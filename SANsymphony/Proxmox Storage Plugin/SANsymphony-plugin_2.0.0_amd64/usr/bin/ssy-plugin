@@ -3,10 +3,6 @@
 
 Installed to /usr/bin/ssy-plugin by the ssy-plugin .deb.
 
-`ssy-plugin` used to be the old interactive prompt-and-answer wizard. That
-is still shipped, as **ssy-plugin-old** — the swap is the whole point of
-this file existing under this name.
-
 Neither the ssy_plugin package nor its third-party dependencies sit on the
 default sys.path, so put both on it before importing:
 
@@ -29,16 +25,13 @@ sys.path.insert(0, HOME)
 # The UI takes no arguments except -V/--version (answered by main()) —
 # so without this an old scripted call like `ssy-plugin ssy --ssyipaddress …`
 # would quietly open a full-screen UI and hang the script on a terminal
-# nobody is watching. Fail loudly and name the command that still does it.
+# nobody is watching. Fail loudly instead.
 _PROG = os.path.basename(sys.argv[0]) or "ssy-plugin"
 if len(sys.argv) > 1 and sys.argv[1] not in ("-V", "--version"):
     _WANTS_HELP = sys.argv[1] in ("-h", "--help")
     print(
         f"{_PROG}: opens the SANsymphony terminal UI and takes no arguments.\n"
-        f"  {_PROG:<18} start the UI\n"
-        f"  {'ssy-plugin-old':<18} the old interactive/CLI wizard "
-        "(ssy | lvm | remove | multipath)\n"
-        f"  {'ssy-plugin-old -h':<18} its own help",
+        f"  {_PROG:<18} start the UI",
         file=sys.stderr,
     )
     sys.exit(0 if _WANTS_HELP else 2)
