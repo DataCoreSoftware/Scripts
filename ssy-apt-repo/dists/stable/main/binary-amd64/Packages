@@ -1,15 +1,22 @@
 Package: ssy-plugin
 Source: ssy-plugin
-Version: 1.1.0
+Version: 2.0.0
 Architecture: amd64
 Maintainer: Prajwal Shetty <prajwal.shetty@datacore.com>
-Depends: python3 (>= 3.6), jq, libpve-storage-perl
-Filename: pool/main/SANsymphony-plugin_1.1.0_amd64.deb
-Size: 29468
-MD5sum: 2347c96da7c4fc447f27ccf46500e453
-SHA1: 4415c7b92d03eecf35099a737df9d038e4baf0c1
-SHA256: 108cf4c1365b3c01f4aa93fd05ab40ee95c18a21da712df9fc10c421cf8c352d
+Depends: python3 (>= 3.11), jq, libpve-storage-perl
+Recommends: python3-systemd
+Filename: pool/main/SANsymphony-plugin_2.0.0_amd64.deb
+Size: 1992116
+MD5sum: 0b77bfc5511c3687edf56e89ce66f0b8
+SHA1: 01ec1e1697e72dd071d3b32e4670d17f50df1d6c
+SHA256: 040c5af666c74604c1081fe0424c52739b89e8fadd1a6e3f1c418a925a17bd77
 Section: utils
 Priority: optional
 Description: A proxmox storage plugin for DataCore SANsymphony.
+ Ships the SANsymphony PVE storage module and the terminal UI for managing
+ SSY storage: /usr/bin/ssy-plugin opens the UI.
+ .
+ The terminal UI's Python dependencies (textual and friends) are bundled under
+ /usr/lib/ssy-plugin/vendor, so no python3-textual package is required and the
+ plugin installs on an air-gapped node.
 
