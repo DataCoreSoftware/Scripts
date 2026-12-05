@@ -1,0 +1,24 @@
+Origin: DataCore Software
+Label: ssy-plugin
+Suite: ssy
+Codename: ssy
+Version: 2.0.0
+Architectures: amd64
+Components: main
+Description: A proxmox storage plugin for DataCore SANsymphony software-defined storage
+Date: Fri, 04 Dec 2026 19:50:09 +0000
+MD5Sum:
+ 881f1ff79e1eae00b446d668b16df751 864 main/binary-amd64/Packages
+ 443343892aeed690025a9dfb28f38727 564 main/binary-amd64/Packages.gz
+ a275574b0aaec369fb457c12c541ddc0 2045 InRelease
+ 13522a398610adb9f2fa1215f0fd52eb 870 Release.gpg
+SHA1:
+ 289d5a53e097579253927ac97dc83efd684e8675 864 main/binary-amd64/Packages
+ d36dc961fd74cc642ecbc44ae609948092e04be5 564 main/binary-amd64/Packages.gz
+ dd02f22d67f05552f7216900bfdf08182ce8e4c4 2045 InRelease
+ 6537621fc592a67690b930455a624b4b4a555d7f 870 Release.gpg
+SHA256:
+ 8beaf8c83da34a5d01f8f7facb86e93e9bf3aeca9f29b69f78e351c4846d7f5e 864 main/binary-amd64/Packages
+ fa6505fda8c9cf25658b78db39bbf546b8fc9214077bc52d9e33348b0d14b00f 564 main/binary-amd64/Packages.gz
+ f33e94645f1a757cd3a4c1d383791671c9190f9c786b18000deb74cab6d378df 2045 InRelease
+ df6229966435dce3f6b4930d12214861b868153e0031e1b91ac6d1bf66b0f8f8 870 Release.gpg
