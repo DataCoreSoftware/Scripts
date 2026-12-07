@@ -11,8 +11,9 @@ use PVE::Storage::ISCSIPlugin;
 use base qw(PVE::Storage::Plugin);
 use MIME::Base64 qw(encode_base64 decode_base64);
 use Data::Dumper;
-use Time::HiRes qw(gettimeofday tv_interval);
+use Time::HiRes qw(gettimeofday tv_interval usleep);
 use PVE::SafeSyslog;
+use Cwd ();
 
 # Example: 192.168.122.252:3260,1 iqn.2003-01.org.linux-iscsi.proxmox-nfs.x8664:sn.00567885ba8f
 my $ISCSI_TARGET_RE = qr/^((?:$IPV4RE|\[$IPV6RE\]):\d+)\,\S+\s+(\S+)\s*$/;
@@ -22,18 +23,8 @@ my $DEBUG = 0;
 my $default_protocol = 'iscsi';
 my $pluginVersion = "ProxmoxPlugin_dev";  # stamped to VERSION at .deb build (build-deb.sh)
 
-# One fixed prefix on everything we emit. Proxmox support redirects third-party
-# plugin problems to the vendor, so a customer's journal export has to be
-# greppable back to us: our lines surface as `pvedaemon[pid]:` or
-# `pvestatd[pid]:`, and the PVE 9 System Log panel has no free-text search, so
-# this prefix is the only handle an operator has on them.
 my $LOG_PREFIX = 'SANsymphonyPlugin';
 
-# Rendered into the message as SANsymphonyPlugin[WARNING]: ... because the
-# syslog PRIORITY is a journald FIELD, and journalctl's default output does not
-# print it -- so every line looked identical regardless of severity unless the
-# reader knew to pass -p or -o json. Spelt the same as the TUI's file sink
-# (%(levelname)s), so one support engineer reading both sees one vocabulary.
 my %LEVEL_LABEL = (
     debug   => 'DEBUG',
     info    => 'INFO',
@@ -41,51 +32,33 @@ my %LEVEL_LABEL = (
     err     => 'ERROR',
 );
 
-my $ISCSIADM = '/usr/bin/iscsiadm';
+our $ISCSIADM = '/usr/bin/iscsiadm';
 my $found_iscsi_support;
-my $NVME_CLI = '/usr/sbin/nvme';
+our $NVME_CLI = '/usr/sbin/nvme';
 my $found_nvme_support;
-my $MULTIPATH_CLI = '/usr/sbin/multipath';
+our $MULTIPATH_CLI = '/usr/sbin/multipath';
+my $MULTIPATHD_CLI = '/usr/sbin/multipathd';
 
-# ---------------------------------------------------------------------------
-# Logging
-#
-# Everything goes through ssy_log so there is exactly one place that knows the
-# prefix, the severity label, the escaping rule, and which levels also reach
-# the task log. NEVER call openlog() or initlog() from here:
-# syslog identity is process-wide, and opening it ourselves would rename
-# pvedaemon's own lines. With no openlog of our own, Sys::Syslog rides whatever
-# identity the calling daemon already established (pvedaemon/pvestatd both call
-# PVE::SafeSyslog::initlog at startup), and falls back to basename($0) under
-# `pvesm`/`qm`. Either way we stay a guest in someone else's log stream.
-#
-# WHY THE PREFIX. Because we are a guest: our lines land in pvedaemon's and
-# pvestatd's streams, and the PVE System Log panel has no free-text search, so
-# the identifier is the only handle an operator has on them.
-#
-# The comparison, checked on a PVE 8 node rather than assumed -- an earlier
-# review asserted that upstream ISCSIPlugin and LVMPlugin call syslog, and they
-# do not:
-#
-#   * NO upstream storage plugin calls syslog. The single occurrence across
-#     /usr/share/perl5/PVE/Storage/*.pm is a COMMENTED-OUT line in BTRFSPlugin.
-#   * ZFSPlugin -- not LVMPlugin -- is the one that uses log_warn, one call
-#     site, via PVE::RESTEnvironment.
-#   * Everything else is bare warn and die: ~70 warns against ~408 dies across
-#     the whole plugin set.
-#
-# So upstream offers no convention to follow and no precedent to point at; the
-# third-party plugins that log deliberately (Pure, StorPool) prefix their
-# syslog lines, which is the practice this follows. Reported in review, not
-# verified here -- neither is installed on this node.
-# ---------------------------------------------------------------------------
+our $SYSFS = '/sys';
+# $DEADLINE (set with `local` by the waiting sub) caps every wait and
+# command timeout.
+our $RESIZE_WAIT_SECS = 30;          # volume_resize: paths + map must grow
+our $ACTIVATE_WAIT_SECS = 5;         # activate_volume: catch up a stale map
+our $RESCAN_INTERVAL = 2;            # seconds between rescans while waiting
+our $POLL_USEC = 500_000;            # between size polls
+our $RESCAN_CMD_TIMEOUT = 10;        # seconds, per command, at most
+our $DEADLINE;                       # absolute time; undef = no wait running
 
-# Defensive only. Nothing currently handed to ssy_log carries a credential --
-# ssy_request deliberately logs method/endpoint/portal/status/ms and never the
-# HTTP::Request, which holds the Basic auth header. But `ssy_debug` is now
-# switchable at runtime BY A CUSTOMER, which makes the debug path reachable in
-# production, and a future call site that passes a config hash or a Dumper of
-# one should not be the thing that learns this lesson.
+sub ssy_now { return Time::HiRes::time() }
+sub ssy_past_deadline { return defined($DEADLINE) && ssy_now() >= $DEADLINE }
+
+sub ssy_cmd_timeout {
+    return $RESCAN_CMD_TIMEOUT if !defined($DEADLINE);
+    my $left = int($DEADLINE - ssy_now() + 0.999);
+    return $left < 1 ? 1 : $left < $RESCAN_CMD_TIMEOUT ? $left : $RESCAN_CMD_TIMEOUT;
+}
+
+# Never call openlog() or initlog(): the syslog identity is process-wide.
 sub ssy_redact {
     my ($text) = @_;
     return $text if !defined($text);
@@ -102,57 +75,17 @@ sub ssy_log {
     $msg = ssy_redact($msg);
     $msg =~ s/\s+\z//;
 
-    # "%s" rather than passing $msg as the format: Sys::Syslog::syslog treats
-    # its first argument as a printf format, and a vDisk caption or a REST
-    # error body containing a literal % would otherwise be mangled (or eat the
-    # next argument). %m in particular expands to errno.
-    # ${LOG_PREFIX} braced, NOT "$LOG_PREFIX[...]": Perl parses that as a
-    # subscript into @LOG_PREFIX and would emit an empty prefix.
+    # "%s": syslog treats its first argument as a printf format.
+    # ${LOG_PREFIX} braced: "$LOG_PREFIX[" would be parsed as an array subscript.
     my $tag = "${LOG_PREFIX}[" . ($LEVEL_LABEL{$level} // uc($level)) . "]";
 
     syslog($level, "%s", "$tag: $msg");
 
-    # ERR and WARNING ALSO go to stderr. PVE's worker captures stderr into the
-    # task log and counts warnings into a task's result line, so without this a
-    # failed disk operation left the operator staring at a task log that says
-    # nothing while the detail sat in the journal they never thought to read.
-    #
-    # This is the ONLY place that decision is made. Call sites used to write
-    # their own `warn` next to an ssy_log call -- two hand-maintained strings
-    # per event, which had already drifted apart in wording, and only the
-    # syslog half went through ssy_redact.
-    #
-    # INFO and DEBUG stay syslog-only: they are the per-operation narrative,
-    # and pushing them to stderr would put routine lines in every task log.
-    #
-    # Precedent, not invention: PVE::RESTEnvironment::log_warn does the same
-    # pair (syslog plus STDERR, with the same "%s" guard). We do not call it
-    # because inside a task it routes to the task ONLY, dropping the syslog
-    # line that makes our events greppable across daemons.
-    #
-    # The trailing \n matters: without it Perl appends "at <file> line N.",
-    # pointing inside this sub rather than at the caller.
+    # err and warning also go to stderr, which PVE copies into the task log.
+    # The trailing \n stops Perl appending "at <file> line N.".
     warn "$tag: $msg\n" if $level eq 'err' || $level eq 'warning';
 }
 
-# Resolve the debug switch. ONE source: the storage.cfg `ssy_debug` option.
-#
-# There used to be a second switch, a marker file at /etc/ssy-plugin/debug,
-# whose job was node-local scope -- storage.cfg lives in /etc/pve, so turning
-# tracing on turns it on for every node in the cluster. That was dropped
-# deliberately: two switches meant two places to look when tracing was on and
-# nobody remembered enabling it, and the file needed an mkdir plus a touch that
-# no package step created. Cluster-wide is the accepted cost; `pvesm set <id>
-# --ssy_debug 1` is now the whole interface, and it is the one a customer can
-# be talked through over the phone and read back with
-# `pvesh get /storage/<id>` (there is no `pvesm config`).
-#
-# Called at each public entry point, where $scfg is in scope. $DEBUG is a
-# file-scoped lexical, so it STAYS SET for the life of the worker process --
-# that is what covers the helpers which never receive an $scfg
-# (ssy_delete_scsi_paths, load_stable_nvme_paths, nvme_tcp_device_list,
-# assert_*_support). Every one of them is reached through an entry point that
-# has already run this, so they trace with the storage they were called for.
 sub ssy_debug_enabled {
     my ($scfg) = @_;
 
@@ -161,7 +94,7 @@ sub ssy_debug_enabled {
 
 sub api {
     my $minver = 3;
-    my $maxver = 16;
+    my $maxver = 17;
 
     my $apiver;
     eval {
@@ -260,16 +193,6 @@ sub options {
         disable => { optional => 1},
         content => { optional => 1},
         protocol  => { optional => 1 },
-        # `ssy_debug`, not `debug`: PVE::Storage::Plugin->init() runs without
-        # property_isolation, so SectionConfig merges every plugin's
-        # properties() into ONE global propertyList and dies with
-        # "duplicate property" on a clash. That die happens at module load, so
-        # a second plugin declaring a bare `debug` would break EVERY storage on
-        # the node, not just ours. `debug` is an obvious name for another
-        # vendor to pick; the prefix costs nothing and removes the collision.
-        #
-        # optional, not fixed: a customer must be able to turn tracing on with
-        # `pvesm set <id> --ssy_debug 1` without recreating the storage.
         ssy_debug => { optional => 1 },
     };
 }
@@ -321,6 +244,14 @@ sub ssy_get_pass {
 sub on_add_hook {
     my ($class, $storeid, $scfg, %sensitive) = @_;
 
+    # SSV-27507: refuse the add when this node lacks the storage's transport
+    # tools. PVE runs check_connection (boolean) before activate_storage, so
+    # otherwise the add fails with only "storage 'X' is not online".
+    my $nodes = $scfg->{nodes};   # a hash: check_config decodes it
+    if (!$scfg->{disable} && (!$nodes || $nodes->{PVE::INotify::nodename()})) {
+        ($scfg->{protocol} // '') eq 'nvme-tcp' ? assert_nvme_support() : assert_iscsi_support();
+    }
+
     if (defined($sensitive{SSYpassword})) {
         my $pass = encode_password($sensitive{SSYpassword});
         ssy_set_pass($pass, $storeid);
@@ -354,7 +285,9 @@ sub on_delete_hook {
     return;
 }
 
-my sub assert_iscsi_support {
+my %tool_warned;   # SSV-27507: warn once per process, not on every pvestatd poll
+
+sub assert_iscsi_support {
     my ($noerr) = @_;
     print "Debug :: PVE::Storage::Custom::SANsymphonyPlugin::sub::assert_iscsi_support\n" if $DEBUG;
 
@@ -364,14 +297,14 @@ my sub assert_iscsi_support {
 
     if (!$found_iscsi_adm_exe) {
         die "$LOG_PREFIX: no iscsi support - please install open-iscsi\n" if !$noerr;
-        ssy_log('warning', "no iscsi support - please install open-iscsi");
+        ssy_log('warning', "no iscsi support - please install open-iscsi") if !$tool_warned{iscsi}++;
     }
 
     my $found_multipath_exe = -x $MULTIPATH_CLI;
 
     if (!$found_multipath_exe) {
         die "$LOG_PREFIX: no multipath support - please install multipath-tools\n" if !$noerr;
-        ssy_log('warning', "no multipath support - please install multipath-tools");
+        ssy_log('warning', "no multipath support - please install multipath-tools") if !$tool_warned{multipath}++;
     }
 
     $found_iscsi_support = $found_iscsi_adm_exe && $found_multipath_exe;
@@ -389,7 +322,7 @@ sub assert_nvme_support {
 
     if (!$found_nvme_support) {
         die "$LOG_PREFIX: no nvme support - please install nvme-cli\n" if !$noerr;
-        ssy_log('warning', "no nvme support - please install nvme-cli");
+        ssy_log('warning', "no nvme support - please install nvme-cli") if !$tool_warned{nvme}++;
     }
 
     return $found_nvme_support;
@@ -398,9 +331,6 @@ sub assert_nvme_support {
 sub status {
     my ($class, $storeid, $scfg, $cache) = @_;
     $DEBUG = ssy_debug_enabled($scfg);
-    # pvestatd calls this every few seconds, so it stays off the journal unless
-    # tracing is explicitly on -- an INFO line here would bury every real
-    # operation within minutes.
     ssy_log('debug', "status poll on '%s'", $storeid) if $DEBUG;
 
     my $active;
@@ -428,7 +358,81 @@ sub status {
         }
     }
 
-    return (0, 0, 0, $active ? 1 : 0);
+    # pool capacity (SSV-27504); no REST call for an inactive storage
+    my @capacity = $active ? ssy_storage_capacity($scfg, $storeid) : ();
+    return @capacity ? (@capacity, 1) : (0, 0, 0, 0);
+}
+
+# Capacity is cached per storage for $CAPACITY_TTL: 20 s stays inside the SAN's
+# 30 s idle drop of pool counters. A failed refresh shows the last good values.
+my %capacity_cache;   # storeid => { tmpl, next, val, ok_at, down }
+my $CAPACITY_TTL = 20;
+my $CAPACITY_STALE = 300;
+
+# set while polling: ssy_request logs its failures at debug only
+our $SSY_QUIET;
+
+sub ssy_log_failure {
+    my ($level, @args) = @_;
+    return ssy_log($level, @args) if !$SSY_QUIET;
+    ssy_log('debug', @args) if $DEBUG;
+}
+
+sub ssy_mono { return Time::HiRes::clock_gettime(Time::HiRes::CLOCK_MONOTONIC()) }
+
+# A usable /performance pool record. A cold one (zeros) is not.
+sub ssy_pool_ok {
+    my ($p) = @_;
+    return ref($p) eq 'HASH' && $p->{BytesTotal}
+        && defined($p->{BytesAvailable}) && defined($p->{BytesAllocated})
+        && $p->{BytesAvailable} <= $p->{BytesTotal};
+}
+
+# (total, avail, used) in bytes; for a mirror, the pool with less free space.
+# Never sleeps or dies.
+sub ssy_storage_capacity {
+    my ($scfg, $storeid) = @_;
+    my $tmpl = $scfg->{vdTemplateName} // '';
+    my $c = $capacity_cache{$storeid};
+    $c = $capacity_cache{$storeid} = { tmpl => $tmpl } if !$c || $c->{tmpl} ne $tmpl;
+    my $now = ssy_mono();
+    return @{ $c->{val} // [0, 0, 0] } if $c->{next} && $now < $c->{next};
+    # a new or long-idle slot starts its failure clock now, so idle time in a
+    # rarely-called API worker never counts as failure time
+    $c->{ok_at} = $now if !$c->{next} || $now - $c->{next} >= $CAPACITY_STALE;
+
+    local $SSY_QUIET = 1;
+    my $val = eval {
+        my (undef, undef, undef, @ids) = ssy_get_vdt_info($scfg, $storeid);
+        my %seen;   # skip empty, all-zero (null GUID) and repeated pool IDs
+        @ids = grep { defined && /[1-9a-f]/i && !$seen{lc $_}++ } @ids;
+        die "VD template has no pool\n" if !@ids;
+        # read every pool before judging, so one cold read primes them all
+        my @recs = map {
+            my $p = ssy_request('GET Pool capacity', $scfg, $storeid, "GET",
+                                "1.0/performance/$_");
+            ref($p) eq 'ARRAY' ? $p->[0] : $p;
+        } @ids;
+        die "pool capacity not collected yet\n" if grep { !ssy_pool_ok($_) } @recs;
+        my ($best) = sort { $a->{BytesAvailable} <=> $b->{BytesAvailable} } @recs;
+        [ map { int($_) } @$best{qw(BytesTotal BytesAvailable BytesAllocated)} ];
+    };
+    $now = ssy_mono();          # stamp after the REST calls, not before
+    $c->{next} = $now + $CAPACITY_TTL;
+    if ($val) {
+        ssy_log('info', "capacity of '%s' available again", $storeid) if $c->{down};
+        @$c{qw(val ok_at down)} = ($val, $now, 0);
+        return @$val;
+    }
+
+    (my $err = $@ || "unknown error") =~ s/\n.*//s;   # first line: no HTTP body
+    ssy_log('debug', "capacity of '%s' unavailable: %s", $storeid, $err) if $DEBUG;
+    if (!$c->{down} && $now - $c->{ok_at} >= $CAPACITY_STALE) {
+        ssy_log('warning', "capacity of '%s' unavailable for %ds, showing the "
+                         . "last known values: %s", $storeid, $now - $c->{ok_at}, $err);
+        $c->{down} = 1;
+    }
+    return @{ $c->{val} // [0, 0, 0] };
 }
 
 sub iscsi_discovery {
@@ -528,14 +532,14 @@ sub iscsi_session_rescan {
     } else {
         my $atime = $rstat->atime;
         my $tdiff = time() - $atime;
-        # avoid frequent rescans unless the user force it
         return if !($tdiff < 0 || $tdiff > 10) && !$force_rescan;
         utime undef, undef, $rescan_filename;
     }
 
     foreach my $session (@session_list) {
+        last if ssy_past_deadline();
         my $cmd = [$ISCSIADM, '--mode', 'session', '--sid', $session->{session_id}, '--rescan'];
-        eval { run_command($cmd, outfunc => sub {}); };
+        eval { run_command($cmd, outfunc => sub {}, timeout => ssy_cmd_timeout()); };
         if ($@) {
             my $err = $@; $err =~ s/\s+\z//;
             ssy_log('warning', "iSCSI rescan of session %s failed: %s",
@@ -551,7 +555,8 @@ sub iscsi_session_list {
 
     my $res = {};
     eval {
-        run_command($cmd, errmsg => 'iscsi session scan failed', outfunc => sub {
+        run_command($cmd, errmsg => 'iscsi session scan failed',
+                    timeout => ssy_cmd_timeout(), outfunc => sub {
             my $line = shift;
             # example: tcp: [1] 192.168.122.252:3260,1 iqn.2003-01.org.linux-iscsi.proxmox-nfs.x8664:sn.00567885ba8f (non-flash)
             if ($line =~ m/^tcp:\s+\[(\S+)\]\s+((?:$IPV4RE|\[$IPV6RE\]):\d+)\,\S+\s+(\S+)\s+\S+?\s*$/) {
@@ -660,15 +665,14 @@ sub nvme_session_list {
     my $current_nqn;
 
     eval {
-        run_command($cmd, errmsg => 'nvme session scan failed', outfunc => sub {
+        run_command($cmd, errmsg => 'nvme session scan failed',
+                    timeout => ssy_cmd_timeout(), outfunc => sub {
             my $line = shift;
 
-            # Capture NQN
             if ($line =~ m/NQN=(\S+)/) {
                 $current_nqn = $1;
                 return;
             }
-            # Capture nvme id and IP
             if ($line =~ /^\s*\+\-\s+(nvme\d+)\s+\S+\s+traddr=([^,\s]+)/) {
                 my ($nvme_id, $ip) = ($1, $2);
                 push @{$res->{$current_nqn}}, { session_id => $nvme_id, portal => $ip };
@@ -700,7 +704,6 @@ sub nvme_test_portal {
     $cache //= {};
 
     if (defined($target)) {
-        # check controller state instead if available
         my $sessions = nvme_session($cache, $target);
         for my $session (@{ $sessions // [] }) {
             next if $session->{portal} ne $portal;
@@ -708,7 +711,6 @@ sub nvme_test_portal {
             return $state if $state;
         }
     }
-    # check portal via tcp
     my ($server, $port) = PVE::Tools::parse_host_and_port($portal);
     return 0 if !$server;
     return PVE::Network::tcp_ping($server, $port || 8009, 2);
@@ -717,22 +719,20 @@ sub nvme_test_portal {
 sub activate_storage {
     my ($class, $storeid, $scfg, $cache) = @_;
     $DEBUG = ssy_debug_enabled($scfg);
-    # DEBUG, not INFO: pvestatd re-enters this every few seconds per storage
-    # (PVE::Storage's $cache->{activated} guard is per call chain, not per
-    # process), so an INFO line here would bury every real operation within
-    # minutes. The state CHANGES -- an actual iSCSI/NVMe login -- are logged at
-    # INFO where they happen, below.
     ssy_log('debug', "activate_storage '%s' (protocol %s, portals %s)",
             $storeid, $scfg->{protocol} || $default_protocol,
             $scfg->{portals} // '-') if $DEBUG;
 
-    #Set default protocol as iscsi if not defined.
     $scfg->{protocol} = 'iscsi' if !defined($scfg->{protocol}) || $scfg->{protocol} eq '';
 
-    if ($scfg->{protocol} && $scfg->{protocol} eq 'nvme-tcp') {
+    # SSV-27507: die on a missing tool for this storage's transport, before
+    # ssy_register_host fails with an unrelated error.
+    if ($scfg->{protocol} eq 'nvme-tcp') {
+        assert_nvme_support();
         activate_nvme_storage($storeid, $scfg, $cache);
     }
     else {
+        assert_iscsi_support();
         activate_iscsi_storage($storeid, $scfg, $cache);
     }
 
@@ -823,6 +823,9 @@ sub activate_iscsi_storage {
             push @ssy_session_list, @$sessions;
         }
     }
+
+    # SSV-27506: drop stale LUNs before a rescan reuses their numbers.
+    ssy_flush_stale_iscsi_paths($scfg, $storeid, @ssy_session_list);
 
     iscsi_session_rescan(0, @ssy_session_list) if scalar @ssy_session_list;
 }
@@ -917,7 +920,6 @@ $resolve_virtual_devices = sub {
 	dir_glob_foreach("/sys/$dev/slaves", '([^.].+)', sub {
 	    my ($slave) = @_;
 
-	    # don't check devices multiple times
 	    return if $visited->{$slave};
 	    $visited->{$slave} = 1;
 
@@ -941,13 +943,21 @@ sub activate_volume {
     $DEBUG = ssy_debug_enabled($scfg);
 
     print "Debug :: PVE::Storage::Custom::SANsymphonyPlugin::sub::activate_volume\n" if $DEBUG;
-    
+
+    return ssy_attach_snapshot($class, $storeid, $scfg, $volname, $snapname) if defined($snapname);
+
     my $path = $class->filesystem_path($scfg, $volname, $snapname);
     my $real_path = Cwd::realpath($path);
     die "$LOG_PREFIX: failed to get realpath for '$path': $!\n" if !$real_path;
-    # in case $path does not exist or is not a symlink, check if the returned
-    # $real_path is a block device
     die "$LOG_PREFIX: resolved realpath '$real_path' is not a block device\n" if ! -b $real_path;
+
+    # Catch up with a resize done on another node. Never fatal.
+    eval { ssy_refresh_stale_device($scfg, $path, $storeid, $cache); };
+    if (my $err = $@) {
+        $err =~ s/\s+\z//;
+        ssy_log('warning', "activate '%s': could not refresh the device size: %s",
+                $volname, $err);
+    }
 
     my $device_path = $udev_query_path->($real_path);
     my $resolved_paths = $resolve_virtual_devices->($device_path);
@@ -956,14 +966,9 @@ sub activate_volume {
 
     if ($scfg->{protocol} && $scfg->{protocol} eq 'nvme-tcp')
     {
-        #Do some check for NVMe
     }
     else
     {
-        # foreach my $target (@ssy_targets){
-        #     my $found = $check_devices_part_of_target->($resolved_paths, $target);
-        #     warn "volume '$volname' not part of target '$target'\n" if !$found;
-        # }
         foreach my $target (@ssy_targets){
             my $found = $check_devices_part_of_target->($resolved_paths, $target);
             return if $found;
@@ -998,12 +1003,8 @@ sub alloc_image {
             $vmid // '-', $size, $storeid,
             $scfg->{protocol} || $default_protocol);
     my $ScsiDeviceIdString;
-    my $cache = {};
-    my @ssy_session_list;
     my $size_GiB = $size / (1024*1024);
-    my $volid;
     my $vd_name;
-    my $scsi_id = undef;
 
     if ($scfg->{protocol} && $scfg->{protocol} eq 'nvme-tcp')
     {
@@ -1028,35 +1029,48 @@ sub alloc_image {
 
     ($vd_id, $vd_name, $ScsiDeviceIdString) = ssy_vd_from_vdt($scfg, $storeid, $size_GiB, $vmid, $name);
 
+    # Any failure below must remove the vDisk again (SSV-27509).
+    my $created_id = $vd_id;
+    my @served;    # hosts a serve was attempted on: the only ones to unserve
+    my $result = eval {
+        ssy_alloc_serve_and_wait($class, $storeid, $scfg, $vmid, $created_id,
+                                 $ScsiDeviceIdString, \@served, @host_ids);
+    };
+    if (my $err = $@) {
+        ssy_cleanup_failed_vd($scfg, $storeid, $created_id, $vd_name, $err, @served);
+        ssy_log('err', "alloc_image failed on '%s' for VM %s", $storeid, $vmid);
+        die $err;
+    }
+    return $result;
+}
+
+# Serves a vDisk to the hosts and waits for its block device. Hosts go onto
+# @$served before their serve request, so a half-failed serve is still undone.
+sub ssy_alloc_serve_and_wait {
+    my ($class, $storeid, $scfg, $vmid, $vd_id, $ScsiDeviceIdString, $served, @host_ids) = @_;
+    my $cache = {};
+    my @ssy_session_list;
+    my $volid;
+    my $scsi_id = undef;
+
     my $lun  = ssy_get_lun($scfg, $storeid, $vd_id);
 
     foreach my $host_id (@host_ids){
+        push @$served, $host_id;
         ssy_serve_vd($scfg, $storeid, $host_id, $vd_id, $lun);
     }
 
     # A VM with 2+ VDs gets one VD group; a group failure must never fail the allocation.
-    eval { ssy_ensure_vd_group($class, $scfg, $storeid, $vmid, $vd_id); };
+    # VM id 0 is a snapshot attached for reading: no VM, no group.
+    eval { ssy_ensure_vd_group($class, $scfg, $storeid, $vmid, $vd_id) if $vmid; };
     ssy_log('warning', "Could not group the VDs of VM %s: %s", $vmid, $@) if $@;
 
-    my @ssy_targets = split(/\s*,\s*/, $scfg->{targets});
-
-    if ($scfg->{protocol} && $scfg->{protocol} eq 'nvme-tcp')
-    {
-        my $target = $ssy_targets[0];
-        my $session = nvme_session($cache, $target);
-        push @ssy_session_list, @$session if defined($session);
-    }
-    else
-    {
-        for (my $i = 0; $i < scalar @ssy_targets; $i++) {
-            my $sessions = iscsi_session($cache, $ssy_targets[$i]);
-            push @ssy_session_list, @$sessions if defined($sessions);
-        }
-        iscsi_session_rescan(1, @ssy_session_list) if scalar @ssy_session_list;
-    }
+    @ssy_session_list = ssy_storage_sessions($scfg, $cache);
+    ssy_flush_stale_iscsi_paths($scfg, $storeid, @ssy_session_list) if !ssy_is_nvme($scfg);
+    iscsi_session_rescan(1, @ssy_session_list)
+        if @ssy_session_list && !ssy_is_nvme($scfg);
 
     if (!scalar @ssy_session_list) {
-        ssy_unserve_delete_vd($vd_id, $scfg, $storeid, @host_ids);
         die "$LOG_PREFIX: no active " . (($scfg->{protocol} && $scfg->{protocol} eq 'nvme-tcp') ? "NVMe" : "iSCSI")
           . " session for storage '$storeid' - check portal connectivity\n";
     }
@@ -1078,8 +1092,6 @@ sub alloc_image {
                 if(lc($entry) eq lc($nvme_uuid)) {
                     $scsi_id = $entry;
 
-                    # Call nvme_tcp_device_list() and match by uuid to get
-                    # real ctrl_num and ns_num
                     my $devices = nvme_tcp_device_list();
                     my @ssy_targets = split(/\s*,\s*/, $scfg->{targets});
 
@@ -1087,8 +1099,6 @@ sub alloc_image {
                         next if !$devices->{$target};
                         foreach my $vol_key (keys %{$devices->{$target}}) {
                             if ($vol_key =~ /\Q$nvme_uuid\E/) {
-                                # vol_key is like "0.<ctrl_num>.<ns_num>.nvme-uuid.xxx:<vmid>"
-                                # Replace the discovered vmid with the actual vmid
                                 ($volid = $vol_key) =~ s/:\d+$/:$vmid/;
                                 print "NVMe VolId: $volid\n" if $DEBUG;
                                 last FIND_VOLID;
@@ -1107,8 +1117,7 @@ sub alloc_image {
     }
     else
     {
-        # The 3 prefix specifically indicates SCSI-3 compliant storage devices.
-        # This is standardized and relates to how the device presents its World Wide Identifier (WWID).
+        # multipath WWIDs carry the prefix 3 (NAA identifier)
         my $wwid = "3" . lc($ScsiDeviceIdString);
 
         ($wwid) = $wwid =~ /^([0-9A-Fa-f]+)$/; # untaint
@@ -1128,7 +1137,9 @@ sub alloc_image {
 
             if ($line =~ /(\d+):(\d+):(\d+):(\d+)/) {
                 my ($host, $channel, $target, $lun) = ($1, $2, $3, $4);
-                $volid = "$channel.$target.$lun.$scsi_id:$vmid";
+                # The multipath map can exist before udev has made the by-id link:
+                # without it the volume name would be unusable, so scan again.
+                $volid = "$channel.$target.$lun.$scsi_id:$vmid" if defined($scsi_id);
                 return;
             }
         });
@@ -1142,14 +1153,10 @@ sub alloc_image {
         goto scan;
     }
     
-    print "$LOG_PREFIX: unable to allocate the disk - deleting the vDisk that was created\n";
-    ssy_log('err', "alloc_image: device for vDisk %s did not appear within "
-                 . "%ds - rolling back (unserve + delete)", $vd_id, $sleep);
-
-    ssy_unserve_delete_vd($vd_id, $scfg, $storeid, @host_ids);
-
-    ssy_log('err', "alloc_image failed on '%s' for VM %s", $storeid, $vmid);
-    die "$LOG_PREFIX: ERROR on image allocation\n";
+    ssy_log('err', "alloc_image: device for vDisk %s did not appear within %ds",
+            $vd_id, $sleep);
+    die "$LOG_PREFIX: ERROR on image allocation: the device of vDisk $vd_id "
+      . "did not appear within ${sleep}s\n";
 }
 
 sub free_image {
@@ -1174,12 +1181,8 @@ sub free_image {
         $vd_id = ssy_get_vd_id_from_nvmeuuid($scfg, $nvmeuuid, $storeid);
     }
 
-    # Was `return undef if $vd_id eq 0 || undef;` -- three problems: `eq 0` is a
-    # string comparison that warns under `use warnings` when $vd_id is undef
-    # (the case it exists to catch), the `|| undef` half is a no-op, and the
-    # whole thing returned silently. A delete that quietly does nothing is the
-    # worst outcome here: PVE goes on to drop the disk from the VM config while
-    # the vDisk stays served on the SAN, so the orphan is only found much later.
+    # A delete that silently does nothing would let PVE drop the disk from the
+    # VM config while the vDisk stays served on the SAN.
     if (!defined($vd_id) || !$vd_id) {
         ssy_log('warning', "free_image('%s') on '%s': no SANsymphony vDisk "
                          . "found for that volume -- nothing unserved or "
@@ -1192,6 +1195,14 @@ sub free_image {
             $vd_id, $volname, $storeid);
 
     my @host_ids = ssy_get_host_ids($scfg, $storeid);
+
+    # SANsymphony refuses to delete a vDisk that has a served snapshot.
+    eval {
+        foreach my $s (values %{ ssy_volume_snapshots($scfg, $storeid, $vd_id) }) {
+            ssy_detach_snapshot($scfg, $storeid, $s->{vdisk}, @host_ids) if ssy_is_served($s->{vdisk});
+        }
+    };
+    ssy_log('warning', "Could not detach the snapshots of VD %s: %s", $vd_id, $@) if $@;
 
     # the group lookup must never stop the disk from being freed
     my $group_id;
@@ -1206,19 +1217,14 @@ sub free_image {
     print "$LOG_PREFIX: SANsymphony VD with ID $vd_id got unserved and deleted successfully\n";
     ssy_log('info', "vDisk %s unserved and deleted successfully", $vd_id);
 
-    # drop the VM's VD group once its last VD is gone
     if ($group_id) {
         eval {
-            # DataCore destroys the snapshots and rollbacks of a VD group when
-            # the group is deleted, so keep the group while a snapshot or
-            # rollback group under it still has member vDisks. But DataCore
-            # removes a deleted VD's own snapshots a few seconds AFTER the
-            # delete returns (seen live: ~20 s), so look again before giving
-            # up: keeping the group on the first look leaked it for good.
-            # The REST list can still show the VD just deleted: leave it out.
-            # Empty shells DataCore keeps listed hold nothing, so they do not
-            # count. Fail CLOSED: a record without ParentGroupId is treated
-            # as possibly ours while it has members.
+            # Deleting a VD group destroys the snapshots and rollbacks under it,
+            # so keep the group while one of those still has member vDisks.
+            # DataCore removes a deleted VD's snapshots only ~20 s after the
+            # delete, so look again before giving up. The VD just deleted may
+            # still be listed; empty groups do not count; a record without
+            # ParentGroupId counts as possibly ours.
             my ($left, $kept) = (0, 0);
             for my $try (1 .. 10) {
                 my $now = ssy_get_vds($scfg, $storeid);
@@ -1269,16 +1275,43 @@ sub ssy_delete_scsi_paths {
     });
 }
 
+# Remove this storage's DataCore LUNs that no vDisk has any more; open maps are kept.
+sub ssy_flush_stale_iscsi_paths {
+    my ($scfg, $storeid, @sessions) = @_;
+    eval {
+        my %held;                           # wwid -> has a dm holder
+        for my $sid (map { $_->{session_id} } @sessions) {
+            my (undef, $host) = dir_glob_regex("$SYSFS/class/iscsi_session/session$sid/device", 'target(\d+):.*');
+            next if !defined($host);
+            dir_glob_foreach("$SYSFS/bus/scsi/devices", "$host:" . '\d+:\d+:\d+', sub {
+                my $d = "$SYSFS/bus/scsi/devices/$_[0]";
+                return if (file_read_firstline("$d/vendor") // '') !~ /DataCore/;
+                my ($wwid) = lc(file_read_firstline("$d/wwid") // '') =~ /^\w+\.(\S+)/ or return;
+                $held{$wwid} ||= () = glob("$d/block/*/holders/dm-*");
+            });
+        }
+        return if !%held;
+        my $vds = ssy_get_vds($scfg, $storeid);
+        return if ref($vds) ne 'ARRAY' || !@$vds;
+        my %served = map { lc($_->{ScsiDeviceIdString} // '') => 1 } @$vds;
+        for my $wwid (grep { !$served{$_} } sort keys %held) {
+            my $ok = !$held{$wwid} || eval { run_command(['multipath', '-f', "3$wwid"], outfunc => sub {}, errfunc => sub {}); 1 };
+            ssy_log('warning', "Stale LUN %s on '%s' still in use, not removed: %s", $wwid, $storeid, $@), next if !$ok;
+            ssy_log('info', "Removing stale paths of deleted vDisk %s on '%s'", $wwid, $storeid);
+            ssy_delete_scsi_paths($wwid);
+        }
+    };
+    ssy_log('warning', "Stale path cleanup failed on '%s': %s", $storeid, $@) if $@;
+}
+
 sub ssy_request {
     my ($request, $scfg, $storeid, $method, $endpoint, $body) = @_;
 
-    # Chatty GETs stay off the journal: pvestatd calls status() every few
-    # seconds and each of those fans out to host/template/port lookups, so
-    # logging them would bury every real operation. The snapshot / rollback
-    # group lists are read on every free_image. They are still traced under
-    # `debug`.
+    # Polled GETs (pvestatd, snapshot waits) are logged at debug only.
     my $chatty = ($request eq "GET HOSTs" || $request eq "GET VD Templates"
-                  || $request eq "GET PORTS"
+                  || $request eq "GET Virtual Disks"
+                  || $request eq "GET Snapshots" || $request eq "GET Logical Disks"
+                  || $request eq "GET PORTS" || $request eq "GET Pool capacity"
                   || $request =~ /^GET (?:snapshot|rollback)groups$/);
     if ($chatty) {
         ssy_log('debug', "REST %s %s (%s)", $method, $endpoint, $request)
@@ -1314,13 +1347,10 @@ sub ssy_request {
             $req->content(encode_json($body));
         }
 
-        # A skipped portal used to be invisible, which is exactly the evidence
-        # needed to tell "the SAN refused us" from "we never reached the SAN".
         if (!PVE::Network::tcp_ping($portal, 443, 2)) {
             push @unreachable, $portal;
-            ssy_log('warning', "REST portal %s unreachable (tcp_ping :443 "
-                             . "timed out after 2s), trying the next portal",
-                    $portal);
+            ssy_log_failure('warning', "REST portal %s unreachable (tcp_ping "
+                            . ":443 timed out after 2s)", $portal);
             next;
         }
 
@@ -1340,21 +1370,53 @@ sub ssy_request {
                 return $res;
             }
         } else {
-            # Note: this dies on the FIRST portal that answers with an HTTP
-            # error rather than trying the next one, so portal failover only
-            # covers TCP unreachability. Deliberately left as-is; the log line
-            # names the portal so the behaviour is at least visible.
+            # Dies on the first portal that answers with an HTTP error: portal
+            # failover covers only TCP unreachability.
             # info, not err: the die below already puts the failure in the task log
-            ssy_log('info', "REST %s %s -> %s in %dms via %s (%s) FAILED",
-                    $method, $endpoint, $res->status_line, $ms, $portal,
-                    $request);
-            die "$LOG_PREFIX: SANsymphony API request $request failed with HTTP Error: " . $res->status_line ." \nHTTP Response: " . $res->decoded_content;
+            ssy_log_failure('info', "REST %s %s -> %s in %dms via %s (%s) FAILED",
+                            $method, $endpoint, $res->status_line, $ms, $portal,
+                            $request);
+            my $detail = ssy_error_detail($res->decoded_content);
+            ssy_log('debug', "REST %s %s response body: %s", $method, $endpoint,
+                    $res->decoded_content // '');
+            die "$LOG_PREFIX: SANsymphony API request $request failed with HTTP Error: " . $res->status_line
+              . (length($detail) ? " \nHTTP Response: $detail" : "") . "\n";
         }
     }
 
-    ssy_log('err', "REST %s %s (%s) failed: no portal reachable of %s",
-            $method, $endpoint, $request, join(', ', @ssy_portals));
+    ssy_log_failure('err', "REST %s %s (%s) failed: no portal reachable of %s",
+                    $method, $endpoint, $request, join(', ', @ssy_portals));
     die "$LOG_PREFIX: The REST server is not reachable on @ssy_portals \n";
+}
+
+# The reason in a failed REST response body, as one short line (DataCore sends
+# JSON, IIS in front of it a whole HTML page).
+sub ssy_error_detail {
+    my ($body) = @_;
+    $body //= '';
+    my $detail;
+    # JSON->new->decode, not decode_json: the body is already decoded text, and
+    # decode_json dies with "Wide character" on any non-ASCII character in it.
+    my $j = eval { JSON->new->decode($body) };
+    if (ref($j) eq 'HASH') {
+        my @errs = grep { ref($_) eq 'HASH' } @{ ref($j->{ErrorsCode}) eq 'ARRAY' ? $j->{ErrorsCode} : [] };
+        $detail = join('; ', map {
+            "[" . ($_->{ErrorCode} // '?') . "] " . ($_->{Description} // $_->{Message} // 'no message')
+        } @errs);
+        ($detail) = grep { defined && !ref && length } @$j{qw(Message Description ExceptionMessage)}
+            if !length($detail);
+    } elsif ($body =~ /<\s*(?:!doctype|html|head|body|title)\b/i) {
+        ($detail) = $body =~ m{<title[^>]*>\s*(.*?)\s*</title>}is;
+        if (!length($detail // '')) {    # a page without a title: its text
+            ($detail = $body) =~ s{<(style|script)\b.*?</\1>}{ }gis;
+            $detail =~ s/<[^>]*>/ /g;
+        }
+    }
+    # Nothing recognised (other JSON, plain text): the body itself, clipped below.
+    $detail = $body if !length($detail // '');
+    $detail =~ s/\s+/ /g;
+    $detail =~ s/^ | $//g;
+    return length($detail) > 300 ? substr($detail, 0, 300) . '...' : $detail;
 }
 
 sub ssy_get_vds {
@@ -1364,17 +1426,23 @@ sub ssy_get_vds {
     return $vds;
 }
 
-sub ssy_get_vdt_info {
+sub ssy_get_vdt {
     my ($scfg, $storeid) = @_;
 
     my $data = ssy_request('GET VD Templates', $scfg, $storeid, "GET", "/1.0/virtualdisktemplates" );
 
     foreach my $vdt (@$data){
-        if ($vdt->{Caption} eq $scfg->{vdTemplateName}) {
-            return ($vdt->{Id}, $vdt->{VirtualDiskAlias}, $vdt->{NVMeEnabled});
-        }
+        return $vdt if $vdt->{Caption} eq $scfg->{vdTemplateName};
     }
     die "$LOG_PREFIX: Did not find the appropriate VD Template details";
+}
+
+sub ssy_get_vdt_info {
+    my ($scfg, $storeid) = @_;
+
+    my $vdt = ssy_get_vdt($scfg, $storeid);
+    return ($vdt->{Id}, $vdt->{VirtualDiskAlias}, $vdt->{NVMeEnabled},
+            $vdt->{FirstDiskPoolId}, $vdt->{SecondDiskPoolId});
 }
 
 sub ssy_get_vd_id_from_wwid {
@@ -1578,8 +1646,7 @@ sub ssy_get_ports {
     return $ports;
 }
 
-# DataCore host Id that owns the given initiator port, undef if none. $ports may be
-# passed to avoid refetching.
+# DataCore host Id that owns the given initiator port, undef if none.
 sub ssy_find_host_id_by_port {
     my ($scfg, $storeid, $initiator, $ports) = @_;
     return undef if !defined $initiator || $initiator eq '';
@@ -1607,7 +1674,6 @@ sub ssy_add_host {
         OperatingSystem => 7,
         MPIO => 'true',
         Alua => 'true' 
-        # PreferredServer => "Array of preferred server IDs, the default is auto-select" (optional),
     });
 
     return $data->{Id};
@@ -1681,37 +1747,127 @@ sub ssy_get_host_ids {
     return @hosts;
 }
 
-sub ssy_get_vmid {
-    my ($scsi_id) = @_;
-    my $scsi_value;
-    # Directory containing VM .conf files
-    my $dir = '/etc/pve/qemu-server/';
-
-    opendir(my $dh, $dir) or die "$LOG_PREFIX: Cannot open directory $dir: $!\n";
-    my @files = grep { /\.conf$/ && -f "$dir/$_" } readdir($dh);
-    closedir($dh);
-
-    foreach my $file (@files) {
-        my $config_file = "$dir$file";
-        
-        open(my $fh, '<', $config_file) or die "$LOG_PREFIX: Could not open file '$config_file': $!\n";
-
-        while (my $line = <$fh>) {
-            chomp $line;
-            if ($line =~ /^scsi\d+:\s*(.+)$/g) {
-                $scsi_value = $1;
-
-                if (index($1, $scsi_id) != -1) {
-                    if ($file =~ /^(\d+)\.conf$/) {
-                        close($fh);
-                        return $1;
-                    }
-                }
-            }
-        }
-    }
-    return 0;
+# The owner tag in a vDisk's Description is the source of truth for which
+# storage and VM the vDisk belongs to, as the LV name is for the LVM plugin
+# (SSV-27505). Text around the tag is the user's; the text inside the brackets
+# must not be edited by hand.
+sub ssy_vm_tag {
+    my ($storeid, $vmid) = @_;
+    return sprintf("[Proxmox storage %s VM %s]", $storeid, $vmid);
 }
+
+# Also matches the "[Proxmox VM <n>]" form written before the storage id was added.
+our $VM_TAG_RE = qr/\[Proxmox (?:storage (\S+) )?VM (\d+)\]/;
+
+# (storeid or undef, vmid) of the owner tag in a Description; () when it has none.
+sub ssy_parse_vm_tag {
+    my ($desc) = @_;
+    return ($desc // '') =~ $VM_TAG_RE ? ($1, $2) : ();
+}
+
+# A sub of its own so the unit tests can stub it.
+sub ssy_storage_ids { return eval { PVE::Storage::config()->{ids} }; }
+
+# Who owns each vDisk of this storage: { lc(wwid) and lc(nvme-uuid) => { vmid, vd, heal } }.
+#  1. Tagged for this storage: the tag decides, nothing else is read.
+#  2. Untagged (GA <= 1.1.0), tagged without a storage id, or tagged for a storage id
+#     that no longer exists: ours only if the caption is the one the plugin gives a
+#     new vDisk, "<vmid>-<template alias>". 'heal' asks for the tag to be written.
+#  3. Anything else is not a volume of this storage.
+# The caller lists only vDisks that are block devices on this node, so a vDisk of
+# another cluster on the same SAN can never be claimed here.
+sub ssy_owner_map {
+    my ($scfg, $storeid, $vds) = @_;
+
+    $vds //= ssy_get_vds($scfg, $storeid);
+    die "$LOG_PREFIX: Unexpected response listing the virtual disks\n" if ref($vds) ne 'ARRAY';
+
+    my $alias = eval { (ssy_get_vdt_info($scfg, $storeid))[1] };
+    if (my $err = $@) {
+        $err =~ s/\s+\z//;
+        ssy_log('warning', "cannot read the vDisk template of '%s' (%s): vDisks without "
+                         . "an owner tag are not listed", $storeid, $err);
+    }
+    my $legacy_re = defined($alias) && length($alias)
+        ? qr/^(?:vm-)?(\d+)-(?:cloudinit-)?\Q$alias\E(?: \d+)?$/ : undef;
+    my $storages = ssy_storage_ids();
+
+    my %map;
+    foreach my $vd (@$vds) {
+        my $sid = $vd->{ScsiDeviceIdString};
+        next if !defined($sid) || !length($sid);
+
+        my ($tag_store, $tag_vmid) = ssy_parse_vm_tag($vd->{Description});
+        my ($vmid, $heal);
+        if (defined($tag_store) && $tag_store eq $storeid) {
+            $vmid = $tag_vmid;
+        } elsif (defined($tag_store) && (!$storages || $storages->{$tag_store})) {
+            next;    # another storage's vDisk (or we cannot tell: leave it alone)
+        } elsif ($legacy_re && ($vd->{Caption} // '') =~ $legacy_re) {
+            $vmid = $tag_vmid // $1;
+            $heal = 1;
+        } else {
+            next;
+        }
+        $vmid = int($vmid);
+        next if !$vmid;
+
+        my $entry = { vmid => $vmid, vd => $vd, heal => $heal };
+        $map{lc($sid)} = $entry;
+        my $uuid = eval { wwn_to_nvme_uuid($sid) };
+        $map{lc($uuid)} = $entry if $uuid;
+    }
+    return \%map;
+}
+
+# The first listing after an upgrade may find many untagged vDisks; do not let
+# it stall the GUI. The rest are tagged by the following listings.
+our $TAG_HEALS_PER_LIST = 20;
+# ... nor may a slow SAN: no further vDisk is tagged once a listing has spent
+# this long on it (a GUI listing is a synchronous API call, 30 s at most).
+# ponytail: the write in flight is not bounded, ssy_request has no timeout;
+# give it one if a single slow PUT ever pushes a listing past the limit.
+our $TAG_HEAL_SECS = 5;
+my %tag_heal_failed;    # storeid => 1: a failing PUT is logged once, not per vDisk
+
+# Text outside the tag is kept. Never fatal: 1 = tag in place, 0 = write failed.
+sub ssy_ensure_vd_tag {
+    my ($scfg, $storeid, $vd, $vmid) = @_;
+
+    my $tag = ssy_vm_tag($storeid, $vmid);
+    my $desc = $vd->{Description} // '';
+    return 1 if index($desc, $tag) >= 0;
+
+    my $new = $desc;
+    if ($new !~ s/$VM_TAG_RE/$tag/) {
+        $new = length($desc) ? "$tag $desc" : $tag;
+    }
+
+    eval {
+        ssy_request('Tag Virtual Disk', $scfg, $storeid, 'PUT', "/1.0/virtualdisks/$vd->{Id}", {
+            Description => $new,
+        });
+    };
+    if (my $err = $@) {
+        $err =~ s/\s+\z//;
+        ssy_log('warning', "could not tag the vDisks of '%s' with their owner (%s); "
+                         . "they are still listed by their name", $storeid, $err)
+            if !$tag_heal_failed{$storeid}++;
+        return 0;
+    }
+    delete $tag_heal_failed{$storeid};    # a later failure is reported again
+    $vd->{Description} = $new;
+    ssy_log('info', "tagged vDisk %s ('%s') as %s", $vd->{Id}, $vd->{Caption} // '?', $tag);
+    return 1;
+}
+
+# How long a new vDisk may take to show up healthy. alloc_image runs inside
+# PVE's storage lock, which aborts after 60 s; 40 s leaves time to delete the
+# vDisk again (20 s or more on an NVMe SAN).
+our $VD_CREATE_WAIT_SECS = 40;
+
+# A sub of its own so the unit tests can stub the wait out.
+sub ssy_sleep { sleep($_[0]) }
 
 sub ssy_vd_from_vdt {
     my ($scfg, $storeid, $size_GiB, $vmid, $name) = @_;
@@ -1724,14 +1880,16 @@ sub ssy_vd_from_vdt {
     } else {
         $vd_name = "$vmid-$vdt_alias";
     }
-    if ($size_GiB < 1) {
+    
+    if ($size_GiB > 0 && $size_GiB < 1) {
         $size_GiB = 1; # enforce minimum size of 1 GB
     }
 
+    my $start = time();    # the create request itself counts against the wait budget
     my $vd = ssy_request('CREATE VD from VD Template', $scfg, $storeid, 'POST', '1.0/virtualdisks', {
         VirtualDiskTemplate => $vdt_id,
         Name => $vd_name,
-        Description => ssy_vm_tag($vmid),
+        Description => ssy_vm_tag($storeid, $vmid),
         Size => "$size_GiB GB",
         Count => 1,
     });
@@ -1740,35 +1898,47 @@ sub ssy_vd_from_vdt {
         my $vd_id = $vd->[0]{Id}; # getting the first element in the array is the new VD as we are creating only one VD
 	    my $ScsiDeviceIdString = $vd->[0]{ScsiDeviceIdString};
 
-        # Wait until the VD reaches a healthy status before returning
-        my $max_wait = 60; # seconds
+        # SANsymphony's vDisk list can lag a create, so "not listed yet" is
+        # waited out like "not healthy yet" (SSV-27509). A failed list call is
+        # retried within the same wall-clock budget. On a timeout the new VD
+        # is deleted again.
+        my $max_wait = $VD_CREATE_WAIT_SECS;
         my $waited = 0;
         while (1)
         {
-            my $vds = ssy_get_vds($scfg, $storeid);
-            my ($vd) = grep { lc($_->{Id}) eq lc($vd_id) } @$vds;
-            if (!$vd)
-            {
-                die "$LOG_PREFIX: VD '$vd_name' not found in virtual disk list after creation\n";
+            my $vds = eval { ssy_get_vds($scfg, $storeid) };
+            my $list_err = $@;
+            my ($vd, $health);
+            if ($list_err) {
+                (my $e = $list_err) =~ s/\s+\z//;
+                ssy_log('warning', "create vDisk %s ('%s'): listing vDisks failed, "
+                                 . "retrying: %s", $vd_id, $vd_name, $e);
+            } else {
+                ($vd) = grep { lc($_->{Id}) eq lc($vd_id) } @$vds;
+                $health = $vd ? ($vd->{DiskStatus} // '') : undef;
+                last if defined($health) && $health eq '0';
+                print "Waiting for VD '$vd_name' to " . ($vd ? "become healthy... DiskStatus=$health" : "be listed")
+                    . "\n" if $DEBUG;
             }
 
-            my $health = $vd->{DiskStatus} // '';
-            print "Waiting for VD '$vd_name' to become healthy... DiskStatus=$health\n" if $DEBUG;
-            last if $health eq '0';
-
-            if ($waited >= $max_wait)
+            if ($waited >= $max_wait || time() - $start >= $max_wait)
             {
-                die "$LOG_PREFIX: VD '$vd_name' did not become healthy within ${max_wait}s (DiskStatus=$health)\n";
+                if ($list_err) {
+                    ssy_cleanup_failed_vd($scfg, $storeid, $vd_id, $vd_name, $list_err);
+                    die $list_err;
+                }
+                my $msg = $vd
+                    ? "VD '$vd_name' did not become healthy within ${max_wait}s (DiskStatus=$health)"
+                    : "VD '$vd_name' not found in virtual disk list within ${max_wait}s after creation";
+                ssy_cleanup_failed_vd($scfg, $storeid, $vd_id, $vd_name, $msg);
+                die "$LOG_PREFIX: $msg\n";
             }
 
-            sleep(1);
+            ssy_sleep(1);
             $waited++;
         }
 
         print "VD '$vd_name' is healthy after ${waited}s\n" if $DEBUG;
-        # This line used to sit after the if/else below, i.e. after a return in
-        # one branch and a die in the other -- it was never reached, so a
-        # successful create announced itself nowhere. Moved to where it fires.
         print "$LOG_PREFIX: SANsymphony VD got created successfully with Virtual Disk ID = $vd_id\n";
         ssy_log('info', "created vDisk %s ('%s', ScsiDeviceIdString %s) healthy after %ds",
                 $vd_id, $vd_name, $ScsiDeviceIdString // '-', $waited);
@@ -1815,13 +1985,45 @@ sub ssy_get_lun {
     }
 
     if ($lun >= 255) {
-        # Deleting the VD as there are no free LUNs available
-        $data = ssy_request('DELETE VD', $scfg, $storeid, 'DELETE', "1.0/virtualdisks/$vd_id");
-
-        die "$LOG_PREFIX: No free LUNs available for serving the new VD";
+        # The caller must delete the new VD (alloc_image's eval does).
+        die "$LOG_PREFIX: No free LUNs available for serving the new VD\n";
     }
 
     return $lun;
+}
+
+# Clean up after a vDisk create that could not be completed (SSV-27509):
+# unserve, then delete. Never dies; a vDisk that could not be deleted is
+# logged at ERROR with its id and name.
+sub ssy_cleanup_failed_vd {
+    my ($scfg, $storeid, $vd_id, $vd_name, $reason, @served) = @_;
+    my $why = $reason // ''; $why =~ s/\s+\z//;
+    ssy_log('err', "create of vDisk %s ('%s') on '%s' failed (%s) - cleaning up",
+            $vd_id, $vd_name // '?', $storeid, $why);
+    print "$LOG_PREFIX: unable to allocate the disk - deleting the vDisk that was created\n";
+    foreach my $host_id (@served) {
+        eval {
+            ssy_request('UNSERVE VD', $scfg, $storeid, 'POST', "1.0/virtualdisks/$vd_id", {
+                Operation => 'Unserve',
+                Host => $host_id,
+            });
+        };
+        if (my $err = $@) {
+            $err =~ s/\s+\z//;
+            ssy_log('err', "cleanup: could not unserve vDisk %s ('%s') from host %s: %s",
+                    $vd_id, $vd_name // '?', $host_id, $err);
+        }
+    }
+    eval { ssy_request('DELETE VD', $scfg, $storeid, 'DELETE', "1.0/virtualdisks/$vd_id"); };
+    if (my $err = $@) {
+        $err =~ s/\s+\z//;
+        ssy_log('err', "cleanup: could not delete vDisk %s ('%s') on '%s': %s -- "
+                     . "delete it on the SAN, it is not used by any VM",
+                $vd_id, $vd_name // '?', $storeid, $err);
+        return 0;
+    }
+    ssy_log('info', "cleanup: deleted vDisk %s ('%s') on '%s'", $vd_id, $vd_name // '?', $storeid);
+    return 1;
 }
 
 sub ssy_unserve_delete_vd {
@@ -1840,31 +2042,44 @@ sub ssy_unserve_delete_vd {
     $data = ssy_request('DELETE VD', $scfg, $storeid, 'DELETE', "1.0/virtualdisks/$vd_id");
 }
 
-sub ssy_vm_tag { return sprintf("[Proxmox VM %s]", $_[0]); }
-
 # Keep all VDs of a VM (2+) in one VD group named after the VM id.
 # VDs are matched by SCSI id, groups by VirtualDiskGroupId - never by caption.
 sub ssy_ensure_vd_group {
     my ($class, $scfg, $storeid, $vmid, $new_vd_id) = @_;
 
-    # VDs are tagged with their owner at creation (ssy_vd_from_vdt): during a multi-disk
-    # create PVE allocates every disk before it writes the VM config, so list_images
-    # cannot see the earlier disks yet.
-    my $owner_tag = ssy_vm_tag($vmid);
+    # VDs are tagged with their owner at creation (ssy_vd_from_vdt), so the earlier
+    # disks of a multi-disk create are found before PVE has written the VM config.
+    my $owner_tag = ssy_vm_tag($storeid, $vmid);
 
     my $vds = ssy_get_vds($scfg, $storeid);
 
-    my %ids;    # lc(wwid or nvme-uuid) of the VM's existing disks
-    foreach my $img (@{ $class->list_images($storeid, $scfg, $vmid) }) {
+    my %ids;    # lc(wwid or nvme-uuid) of the VM's disks this node already lists
+    foreach my $img (@{ $class->list_images($storeid, $scfg, $vmid, undef, { ssy_vds => $vds }) }) {
         $ids{lc($1)} = 1 if $img->{volid} =~ /\d+\.\d+\.\d+\.scsi-3(\w+):\d+$/
                          || $img->{volid} =~ /\d+\.\d+\.\d+\.(nvme-uuid\.[^:]+):\d+$/;
     }
 
-    my @vm_vds = grep {
-        lc($_->{Id}) ne lc($new_vd_id)
-        && (index($_->{Description} // '', $owner_tag) >= 0
-            || $ids{lc($_->{ScsiDeviceIdString} // '')} || $ids{lc(eval { wwn_to_nvme_uuid($_->{ScsiDeviceIdString}) } // '')})
-    } @$vds;
+    # A vDisk that only carries the tag must also be served: an unserved one is
+    # the orphan of a failed create and must not be grouped (SSV-27509).
+    # IsServed absent (older PSP): the tag alone decides.
+    my @vm_vds;
+    foreach my $vd (@$vds) {
+        next if lc($vd->{Id}) eq lc($new_vd_id);
+        my $sid = $vd->{ScsiDeviceIdString};
+        my $in_conf = defined($sid)
+            && ($ids{lc($sid)} || $ids{lc(eval { wwn_to_nvme_uuid($sid) } // '')});
+        my ($tag_store, $tag_vmid) = ssy_parse_vm_tag($vd->{Description});
+        my $tagged = defined($tag_vmid) && $tag_vmid == $vmid
+            && (!defined($tag_store) || $tag_store eq $storeid);
+        next if !$in_conf && !$tagged;
+        if (!$in_conf && defined($vd->{IsServed}) && !$vd->{IsServed}) {
+            ssy_log('warning', "vDisk %s ('%s') is tagged %s but served to no host -- "
+                             . "an orphan from a failed create? Not grouping it with VM %s",
+                    $vd->{Id}, $vd->{Caption} // '?', $owner_tag, $vmid);
+            next;
+        }
+        push @vm_vds, $vd;
+    }
     return if !@vm_vds;    # single VD: no group
 
     my @disks = ((map { $_->{Id} } @vm_vds), $new_vd_id);
@@ -1966,7 +2181,6 @@ sub iscsi_device_list {
             }
             return if !$bdev;
 
-            #check multipath
             if (-d "/sys/block/$bdev/holders") {
                 my $multipathdev = dir_glob_regex("/sys/block/$bdev/holders", '[A-Za-z]\S*');
                 $bdev = $multipathdev if $multipathdev;
@@ -1978,13 +2192,8 @@ sub iscsi_device_list {
             my $size = file_read_firstline("/sys/block/$bdev/size");
             return if !$size;
 
-            if ($blockdev =~ /scsi-(\w+)$/ ){
-                my $scsi_id = $1;
-                my $ssy_vmid = ssy_get_vmid($scsi_id);
-                $volid = "$channel.$id.$lun.$blockdev:$ssy_vmid";
-            } else {
-                $volid = "$channel.$id.$lun.$blockdev:0";
-            }
+            # ":0" is a placeholder: list_images fills in the owner (ssy_owner_map)
+            $volid = "$channel.$id.$lun.$blockdev:0";
 
             $res->{$target}->{$volid} = {
                 'bdev' => $bdev,
@@ -2008,7 +2217,6 @@ sub load_stable_nvme_paths {
 
     if (my $dh = IO::Dir->new($stabledir)) {
         foreach my $tmp (sort $dh->read) {
-            # Only nvme-uuid.* entries, skip partitions
             next if $tmp =~ m/-part\d+$/;
             next unless $tmp =~ m/^nvme-uuid\./;
 
@@ -2030,9 +2238,7 @@ sub nvme_tcp_device_list {
     my $res = {};
     my $dirname = '/sys/class/nvme';
 
-    # Track merged bdevs we have already recorded so that when two
-    # controllers (nvme1 + nvme2) both expose nvme0c1n1 / nvme0c2n1
-    # pointing at the same merged namespace nvme0n1 we only emit one entry.
+    # Two controllers expose the same merged namespace: emit it once.
     my %seen_bdev;
 
     my $stable_paths = load_stable_nvme_paths();
@@ -2057,25 +2263,17 @@ sub nvme_tcp_device_list {
 
         my $model = file_read_firstline("$dirname/$ent/model");
 
-        # ----------------------------------------------------------------
         # Native-multipath layout:  nvme<subsys>c<ctrl>n<ns>  (no block entry)
         # Standard layout:          nvme<subsys>n<ns>          (has block entry)
-        # Match both with one regex; the 'c\d+' part is optional.
-        # Capture groups: ($ns_ent, $subsys_num, $ns_num)
-        # ----------------------------------------------------------------
         dir_glob_foreach("$dirname/$ent", 'nvme(\d+)(?:c\d+)?n(\d+)', sub {
             my ($ns_ent, $subsys_num, $ns_num) = @_;
 
-            # Reconstruct the *merged* block device name regardless of layout:
-            #   nvme0c1n1  ->  nvme0n1
-            #   nvme0n1    ->  nvme0n1   (unchanged)
+            # merged block device name: nvme0c1n1 -> nvme0n1
             my $bdev = "nvme${subsys_num}n${ns_num}";
             print "nvme_tcp_device_list()-> bdev:$bdev\n" if $DEBUG;
 
-            # Skip if already processed by an earlier controller path
             return if $seen_bdev{$bdev}++;
 
-            # Confirm the merged block device actually exists in sysfs
             return if !-d "/sys/block/$bdev";
 
             # nsid lives on the merged namespace, not the per-path entry
@@ -2084,7 +2282,6 @@ sub nvme_tcp_device_list {
 
             my $wwid = file_read_firstline("/sys/block/$bdev/wwid");
 
-            # Check multipath holders (dm-multipath on top of NVMe native mp)
             if (-d "/sys/block/$bdev/holders") {
                 my $multipathdev = dir_glob_regex("/sys/block/$bdev/holders", '[A-Za-z]\S*');
                 $bdev = $multipathdev if $multipathdev;
@@ -2098,9 +2295,8 @@ sub nvme_tcp_device_list {
 
             my $volid;
             if ($blockdev =~ /^(nvme-uuid\.[^.]+)/) {
-                my $nvme_uuid = $1;
-                my $ssy_vmid  = ssy_get_vmid($nvme_uuid);
-                $volid = "0.$ctrl_num.$nsid.$blockdev:$ssy_vmid";
+                # ":0" is a placeholder: list_images fills in the owner (ssy_owner_map)
+                $volid = "0.$ctrl_num.$nsid.$blockdev:0";
             } else {
                 $volid = "$blockdev.$bdev:0";
             }
@@ -2123,7 +2319,6 @@ sub nvme_tcp_device_list {
         });
     });
 
-    #print "nvme_tcp_device_list():\n" . Dumper($res) . "\n" if $DEBUG;
     return $res;
 }
 
@@ -2179,11 +2374,17 @@ sub list_images {
     print "Debug :: PVE::Storage::Custom::SANsymphonyPlugin::sub::list_images\n" if $DEBUG;
 
     my $res = [];
-    my $owner;
 
     my @ssy_targets = split(/\s*,\s*/, $scfg->{targets});
 
-    # Choose device list based on configured protocol
+    # Dies when the SAN cannot be asked: an empty list would read as "no volumes",
+    # and PVE acts on that (qm rescan, qm destroy --destroy-unreferenced-disks).
+    my $owners = $cache->{ssy_owner_map}->{$storeid}
+        //= ssy_owner_map($scfg, $storeid, $cache->{ssy_vds});
+    my ($heals, $heal_fails) = (0, 0);
+    my %seen;
+    my $heal_until = time() + $TAG_HEAL_SECS;
+
     my $devices;
     if ($scfg->{protocol} && $scfg->{protocol} eq 'nvme-tcp') {
         $cache->{nvme_devices} = nvme_tcp_device_list() if !$cache->{nvme_devices};
@@ -2197,15 +2398,30 @@ sub list_images {
         my $dat = $devices->{$target};
         next if !$dat;
 
-        foreach my $volname (keys %$dat) {
-            # Every volid ends in ":<vmid>" — skip malformed entries
-            next if $volname !~ m/:(\d+)$/;
-            $owner = $1;
+        foreach my $devname (keys %$dat) {
+            print "list_images() -> foreach loop volname: $devname\n" if $DEBUG;
 
-            print "list_images() -> foreach loop volname: $volname\n" if $DEBUG;
-            # Skip volumes with no owner
-            next if $owner eq '0';
+            # The local device's wwid / nvme uuid, as ssy_owner_map keys it
+            my ($key) = $devname =~ /\.scsi-3(\w+):\d+$/;
+            ($key) = $devname =~ /(nvme-uuid\.[^:.]+)[^:]*:\d+$/ if !defined($key);
 
+            my $own = defined($key) ? $owners->{lc($key)} : undef;
+            next if !$own;
+            my $owner = $own->{vmid};
+
+            if ($own->{heal} && $heals < $TAG_HEALS_PER_LIST && time() < $heal_until) {
+                $heals++;
+                $own->{heal} = 0;
+                # One vDisk may refuse a write the others accept, so only a run of
+                # failures stops the listing (REST down / no permission), not the first.
+                if (ssy_ensure_vd_tag($scfg, $storeid, $own->{vd}, $owner)) {
+                    $heal_fails = 0;
+                } elsif (++$heal_fails >= 3) {
+                    $heals = $TAG_HEALS_PER_LIST;
+                }
+            }
+
+            (my $volname = $devname) =~ s/:\d+$/:$owner/;
             my $volid = "$storeid:$volname";
 
             if ($vollist) {
@@ -2213,20 +2429,16 @@ sub list_images {
                 next if !$found;
             } else {
                 # $vmid undef or 0 means "show all", otherwise filter by owner
-                next if defined($vmid) && $vmid ne '0' && ($owner ne $vmid);
+                next if defined($vmid) && $vmid ne '0' && ($owner != $vmid);
             }
 
-            my $info = $dat->{$volname};
-            $info->{volid} = $volid;
-            $info->{vmid}  = $owner;
+            # A copy: the device list is cached and shared between storages
+            my $info = { %{ $dat->{$devname} }, volid => $volid, vmid => $owner };
 
-            # Deduplicate (can happen with multipath)
-            my $exists = grep { $_->{volid} eq $info->{volid} } @$res;
-            push @$res, $info unless $exists;
+            push @$res, $info if !$seen{$info->{volid}}++;
         }
     }
 
-    #print "list_images():\n" . Dumper($res) . "\n" if $DEBUG;
     return $res;
 }
 
@@ -2241,8 +2453,9 @@ sub check_connection {
     my @ssy_portals = split(/\s*,\s*/, $scfg->{portals});
     my @ssy_targets = split(/\s*,\s*/, $scfg->{targets});
 
+    # SSV-27507: return 0, never die - migration calls this without eval.
     if ($scfg->{protocol} && $scfg->{protocol} eq 'nvme-tcp') {
-        return if !assert_nvme_support(1);
+        return 0 if !assert_nvme_support(1);
 
         my $target = $ssy_targets[0]; # NVMe supports a single target
         foreach my $portal (@ssy_portals) {
@@ -2253,6 +2466,8 @@ sub check_connection {
         return 0;
     }
     else {
+        return 0 if !assert_iscsi_support(1);
+
         for (my $i = 0; $i < scalar @ssy_portals; $i++) {
             my $result;
             if ($api_version < 11) {
@@ -2279,18 +2494,330 @@ sub clone_image {
     die "$LOG_PREFIX: can't clone images in iscsi storage\n";
 }
 
+# ---- Proxmox snapshots ------------------------------------------------------
+# One Proxmox snapshot is one differential SANsymphony snapshot. Its name is
+# stored in the Description of the snapshot's own vDisk, because DataCore may
+# alter a duplicate Name.
+
+our $SNAP_WAIT_SECS = 60;
+our $REVERT_LOG_SECS = 15;
+our $REVERT_SETTLE_SECS = 5;
+
+sub ssy_snap_tag { return "[Proxmox snapshot $_[0]]" }
+our $SNAP_TAG_RE = qr/\[Proxmox snapshot ([^\]]+)\]/;
+
+sub ssy_vd_id_from_volname {
+    my ($scfg, $storeid, $volname) = @_;
+
+    my $vd_id;
+    if ($volname =~ /^\d+\.\d+\.\d+\.scsi-3(\w+):\d+$/) {
+        $vd_id = ssy_get_vd_id_from_wwid($scfg, $1, $storeid);
+    } elsif ($volname =~ /^\d+\.\d+\.\d+\.(nvme-uuid\.[^:]+):/) {
+        $vd_id = ssy_get_vd_id_from_nvmeuuid($scfg, $1, $storeid);
+    }
+    die "$LOG_PREFIX: no SANsymphony vDisk found for volume '$volname'\n" if !$vd_id;
+    return $vd_id;
+}
+
+# { <snapname> => <snapshot record + vdisk> } for one vDisk. Snapshot records
+# name logical disks, so vDisks are resolved through the logical disk list.
+sub ssy_volume_snapshots {
+    my ($scfg, $storeid, $vd_id) = @_;
+
+    my @all = @{ ssy_request('GET Snapshots', $scfg, $storeid, 'GET', '1.0/snapshots') } or return {};
+    my %vd_of_ld = map { lc($_->{Id}) => lc($_->{VirtualDiskId} // '') }
+        @{ ssy_request('GET Logical Disks', $scfg, $storeid, 'GET', '1.0/logicaldisks') };
+    my %vd_by_id = map { lc($_->{Id}) => $_ } @{ ssy_get_vds($scfg, $storeid) };
+
+    my %snapshots;
+    foreach my $s (@all) {
+        my ($source_vd, $snapshot_vd) =
+            map { $vd_of_ld{ lc($_ // '') } // '' } @$s{qw(SourceLogicalDiskId DestinationLogicalDiskId)};
+        next if $source_vd ne lc($vd_id);
+        my $vdisk = $vd_by_id{$snapshot_vd} or next;
+        $snapshots{$1} = { %$s, vdisk => $vdisk } if ($vdisk->{Description} // '') =~ $SNAP_TAG_RE;
+    }
+    return \%snapshots;
+}
+
+sub ssy_find_snapshot {
+    my ($scfg, $storeid, $volname, $snap) = @_;
+
+    my $vd_id = ssy_vd_id_from_volname($scfg, $storeid, $volname);
+    return ssy_volume_snapshots($scfg, $storeid, $vd_id)->{$snap};
+}
+
+# Waits until the snapshot is healthy and idle. A new snapshot is not a
+# point-in-time copy before that. A revert ($revert) runs in the background and
+# can take long, so it has no deadline: it logs progress and ends when the
+# snapshot is idle, or has been neither healthy nor busy for $SNAP_WAIT_SECS.
+sub ssy_wait_snapshot_ready {
+    my ($scfg, $storeid, $snapshot_id, $snap, $revert) = @_;
+
+    my $start = ssy_now();
+    local $DEADLINE = $revert ? undef : $start + $SNAP_WAIT_SECS;
+    my ($s, $stopped_at, $rest_err, $began);
+    my $said = $start;
+    until (ssy_past_deadline()) {
+        # A failed poll says nothing about a running revert: keep waiting.
+        local $SSY_QUIET = $revert;
+        my $list = eval { ssy_request('GET Snapshots', $scfg, $storeid, 'GET', '1.0/snapshots') };
+        die $@ if $@ && !$revert;
+        print "$LOG_PREFIX: cannot ask SANsymphony about the revert, still waiting: "
+            . ($@ =~ s/\s+\z//r) . "\n" if $@ && !$rest_err;
+        $rest_err = $@;
+        ($s) = grep { $_->{Id} eq $snapshot_id } @{ $list // [] };
+        my $ready = $s && $s->{State} && !$s->{Failure} && !$s->{ActiveOperation};
+        return if $ready && !$revert;
+        if ($revert) {
+            my $now = ssy_now();
+            # Idle also looks like a revert that has not begun yet.
+            $began ||= $s && $s->{ActiveOperation};
+            return if $ready && ($began || $now - $start >= $REVERT_SETTLE_SECS);
+            if (!$rest_err) {
+                $stopped_at = $ready || ($s && $s->{ActiveOperation}) ? undef : $stopped_at // $now;
+                last if defined($stopped_at) && $now - $stopped_at >= $SNAP_WAIT_SECS;
+            }
+            if ($now - $said >= $REVERT_LOG_SECS) {
+                print "$LOG_PREFIX: reverting to snapshot '$snap', " . int($now - $start) . " s so far\n";
+                $said = $now;
+            }
+        }
+        usleep($revert ? 4 * $POLL_USEC : $POLL_USEC);
+    }
+    die "$LOG_PREFIX: snapshot '$snap' "
+        . ($revert ? "is not healthy after the revert" : "was not ready after $SNAP_WAIT_SECS s")
+        . ($s ? sprintf(" (State %s, Failure %s, ActiveOperation %s)",
+                        map { $_ // '?' } @$s{qw(State Failure ActiveOperation)})
+              : " (not listed by SANsymphony)") . "\n";
+}
+
+sub volume_snapshot {
+    my ($class, $scfg, $storeid, $volname, $snap) = @_;
+    $DEBUG = ssy_debug_enabled($scfg);
+
+    my $vd_id = ssy_vd_id_from_volname($scfg, $storeid, $volname);
+    my $pool = ssy_get_vdt($scfg, $storeid)->{DefaultSnapshotPoolId}
+        or die "$LOG_PREFIX: cannot snapshot '$volname': the virtual disk template "
+             . "'$scfg->{vdTemplateName}' has no preferred snapshot pool. "
+             . "Set one on the template in SANsymphony and try again.\n";
+
+    # Same name already on the SAN: left over from a failed create.
+    if (my $old = ssy_volume_snapshots($scfg, $storeid, $vd_id)->{$snap}) {
+        ssy_log('warning', "replacing SANsymphony snapshot %s of '%s': it is already named '%s' "
+                         . "and unknown to Proxmox", $old->{Id}, $volname, $snap);
+        ssy_delete_snapshot($scfg, $storeid, $old);
+    }
+
+    ssy_log('info', "snapshot '%s' of vDisk %s ('%s' on '%s')", $snap, $vd_id, $volname, $storeid);
+    my $created = ssy_request('Create Snapshot', $scfg, $storeid, 'POST', '1.0/snapshots', {
+        VirtualDisk     => $vd_id,
+        Name            => "pve-$snap",
+        Description     => ssy_snap_tag($snap),
+        DestinationPool => $pool,
+        Type            => 0,    # differential
+    });
+    my $id = (ref($created) eq 'HASH' && $created->{Id})
+        or die "$LOG_PREFIX: SANsymphony returned no id for the new snapshot '$snap'\n";
+    eval { ssy_wait_snapshot_ready($scfg, $storeid, $id, $snap) };
+    if (my $err = $@) {
+        eval { ssy_request('Delete Snapshot', $scfg, $storeid, 'DELETE', "1.0/snapshots/$id") };
+        ssy_log('err', "could not delete unusable snapshot %s of '%s': %s", $id, $volname, $@) if $@;
+        die $err;
+    }
+
+    return undef;
+}
+
+sub volume_snapshot_delete {
+    my ($class, $scfg, $storeid, $volname, $snap, $running) = @_;
+    $DEBUG = ssy_debug_enabled($scfg);
+
+    my $s = ssy_find_snapshot_if_volume($scfg, $storeid, $volname, $snap);
+    if (!$s) {
+        ssy_log('info', "snapshot '%s' of '%s' is already gone", $snap, $volname);
+        return undef;
+    }
+
+    ssy_log('info', "delete snapshot '%s' of '%s' on '%s'", $snap, $volname, $storeid);
+    ssy_delete_snapshot($scfg, $storeid, $s);
+
+    return undef;
+}
+
+# ssy_find_snapshot for the callers that clean up: no vDisk, no snapshot.
+sub ssy_find_snapshot_if_volume {
+    my $s = eval { ssy_find_snapshot(@_) };
+    die $@ if $@ && $@ !~ /no SANsymphony vDisk found/;
+    ssy_log('warning', "volume '%s' has no vDisk on SANsymphony: its snapshot '%s' is treated as gone",
+            @_[2, 3]) if $@;
+    return $s;
+}
+
+sub ssy_delete_snapshot {
+    my ($scfg, $storeid, $s) = @_;
+
+    # SANsymphony refuses to delete a snapshot that is still served, and any
+    # node may have attached it for a clone.
+    ssy_detach_snapshot($scfg, $storeid, $s->{vdisk}, ssy_get_host_ids($scfg, $storeid))
+        if ssy_is_served($s->{vdisk});
+    ssy_request('Delete Snapshot', $scfg, $storeid, 'DELETE', "1.0/snapshots/$s->{Id}");
+}
+
+sub volume_snapshot_rollback {
+    my ($class, $scfg, $storeid, $volname, $snap) = @_;
+    $DEBUG = ssy_debug_enabled($scfg);
+
+    my $s = ssy_find_snapshot($scfg, $storeid, $volname, $snap)
+        or die "$LOG_PREFIX: cannot roll back '$volname': snapshot '$snap' not found on SANsymphony\n";
+
+    ssy_log('info', "roll back '%s' on '%s' to snapshot '%s'", $volname, $storeid, $snap);
+    eval {
+        ssy_request('Revert Snapshot', $scfg, $storeid, 'POST', "1.0/snapshots/$s->{Id}", {
+            Operation => 'Revert',
+        });
+        ssy_wait_snapshot_ready($scfg, $storeid, $s->{Id}, $snap, 1);
+        ssy_wait_reverted_device($class->filesystem_path($scfg, $volname));
+    };
+    if (my $err = $@) {
+        # Proxmox keeps 'lock: rollback' on the VM after a failed rollback
+        my $vmid = ($class->parse_volname($volname))[2];
+        die "$err$LOG_PREFIX: the rollback of VM $vmid did not complete and the VM stays locked. "
+          . "When SANsymphony is idle, run 'qm unlock $vmid' and roll back again.\n";
+    }
+
+    return undef;
+}
+
+# Drops the cached blocks and waits until the device is readable again (paths
+# can take minutes to return after a revert). No deadline.
+sub ssy_wait_reverted_device {
+    my ($path) = @_;
+
+    local $DEADLINE;
+    my @quiet = (outfunc => sub {}, errfunc => sub {});
+    my $said = ssy_now();
+    while (-b $path) {
+        return if eval {
+            run_command(['blockdev', '--flushbufs', $path], @quiet, timeout => ssy_cmd_timeout());
+            run_command(['dd', "if=$path", 'of=/dev/null', 'bs=4096', 'count=1', 'iflag=direct'],
+                        @quiet, timeout => ssy_cmd_timeout());
+            1;
+        };
+        if (ssy_now() - $said >= $REVERT_LOG_SECS) {
+            print "$LOG_PREFIX: waiting for '$path' to be readable again after the revert\n";
+            $said = ssy_now();
+        }
+        usleep($POLL_USEC);
+    }
+    return;
+}
+
+# ---- serving a snapshot to a host (full clone from a snapshot) -------------
+# The snapshot's vDisk is served to the node doing the copy and stays served:
+# another clone on that node may be reading it. Deleting the snapshot or its
+# volume detaches it from every node.
+
+sub ssy_device_path {
+    my ($scfg, $wwid) = @_;
+    my ($id) = ($wwid // '') =~ /^([0-9A-Fa-f]{32})$/
+        or die "$LOG_PREFIX: unexpected vDisk SCSI id '" . ($wwid // '') . "'\n";
+    return '/dev/disk/by-id/' . (ssy_is_nvme($scfg) ? wwn_to_nvme_uuid($id) : 'scsi-3' . lc($id));
+}
+
+sub ssy_local_host_id {
+    my ($scfg, $storeid) = @_;
+
+    my $node = PVE::INotify::nodename();
+    my $initiator = ssy_read_initiator(ssy_initiator_file($node, $scfg));
+    return ssy_find_host_id_by_port($scfg, $storeid, $initiator)
+        // die "$LOG_PREFIX: No registered DataCore host found for node '$node'; activate the storage on that node\n";
+}
+
+sub ssy_attach_snapshot {
+    my ($class, $storeid, $scfg, $volname, $snap) = @_;
+
+    my $s = ssy_find_snapshot($scfg, $storeid, $volname, $snap)
+        or die "$LOG_PREFIX: snapshot '$snap' of '$volname' not found on SANsymphony\n";
+    my $vdisk = $s->{vdisk};
+    my $attached = sub { -b ssy_device_path($scfg, $vdisk->{ScsiDeviceIdString}) };
+    return if $attached->();
+
+    my $host_id = ssy_local_host_id($scfg, $storeid);
+    ssy_log('info', "attaching snapshot '%s' of '%s' to this node", $snap, $volname);
+    # Same lock as an allocation (both pick a free LUN); it may be held a while.
+    $class->cluster_lock_storage($storeid, $scfg->{shared}, 60, sub {
+        # A parallel clone may have attached it while we waited for the lock.
+        return if $attached->();
+        # VM id 0: belongs to no VM, joins no VD group
+        eval { ssy_alloc_serve_and_wait($class, $storeid, $scfg, 0, $vdisk->{Id},
+                                        $vdisk->{ScsiDeviceIdString}, [], $host_id) };
+        if (my $err = $@) { ssy_detach_snapshot($scfg, $storeid, $vdisk, $host_id); die $err; }
+    });
+}
+
+# Older PSPs report no IsServed: assume served.
+sub ssy_is_served { return $_[0]->{IsServed} // 1 }
+
+sub ssy_detach_snapshot {
+    my ($scfg, $storeid, $vdisk, @host_ids) = @_;
+
+    local $SSY_QUIET = 1;    # hosts that never had it refuse
+    foreach my $host_id (@host_ids) {
+        eval {
+            ssy_request('UNSERVE VD', $scfg, $storeid, 'POST', "1.0/virtualdisks/$vdisk->{Id}", {
+                Operation => 'Unserve',
+                Host => $host_id,
+            });
+        };
+    }
+
+    return if ssy_is_nvme($scfg);
+    my ($wwid) = lc($vdisk->{ScsiDeviceIdString} // '') =~ /^([0-9a-f]{32})$/ or return;
+    eval { run_command(['multipath', '-f', "3$wwid"], outfunc => sub {}, errfunc => sub {}); };
+    ssy_delete_scsi_paths($wwid);
+}
+
+sub path {
+    my ($class, $scfg, $volname, $storeid, $snapname) = @_;
+
+    return $class->SUPER::path($scfg, $volname, $storeid) if !defined($snapname);
+
+    my $s = ssy_find_snapshot($scfg, $storeid, $volname, $snapname)
+        or die "$LOG_PREFIX: snapshot '$snapname' of '$volname' not found on SANsymphony\n";
+    my ($vtype, undef, $vmid) = $class->parse_volname($volname);
+    my $path = ssy_device_path($scfg, $s->{vdisk}{ScsiDeviceIdString});
+
+    return wantarray ? ($path, $vmid, $vtype) : $path;
+}
+
+# Nothing to undo; a snapshot attached for a clone stays attached (see above).
+sub deactivate_volume { return 1 }
+
+# { <snapname> => { id => <SANsymphony snapshot id>, timestamp => <epoch> } }
+sub volume_snapshot_info {
+    my ($class, $scfg, $storeid, $volname) = @_;
+
+    my $snapshots = ssy_volume_snapshots($scfg, $storeid, ssy_vd_id_from_volname($scfg, $storeid, $volname));
+    my $info = {};
+    while (my ($snap, $s) = each %$snapshots) {
+        my ($ms) = ($s->{TimeStamp} // '') =~ m{/Date\((\d+)};
+        $info->{$snap} = { id => $s->{Id}, timestamp => int(($ms // 0) / 1000) };
+    }
+    return $info;
+}
+
 sub volume_resize {
     my ($class, $scfg, $storeid, $volname, $size, $running) = @_;
     $DEBUG = ssy_debug_enabled($scfg);
 
-    my $size_GiB = $size / (1024*1024*1024);
+    # Whole MiB, sent as an exact decimal: a rounded GB value reached the SAN
+    # one byte short and the wait below never saw the requested size (SSV-27448).
+    $size = ssy_round_up_mib($size);
+    my $size_GiB = ssy_gib_string($size);
 
-    # A LOCAL $vd_id, deliberately shadowing the file-scoped one declared at the
-    # top of this module. Without it an unparsable $volname left the package
-    # variable holding whatever the last alloc_image in this same worker process
-    # had put there -- and the PUT below then resized THAT vDisk instead, with
-    # no warning. pvedaemon reuses workers, so the two calls really can share a
-    # process.
+    # Local on purpose: the file-scoped $vd_id may still hold the vDisk of an
+    # earlier alloc_image in this worker process.
     my $vd_id;
 
     if ($volname =~ /\d+\.\d+\.\d+\.scsi-3(\w+):\d+$/) {
@@ -2323,13 +2850,296 @@ sub volume_resize {
     });
 
     ssy_log('info', "resize vDisk %s to %s GB completed", $vd_id, $size_GiB);
+
+    # Make sure the vDisk carries its owner tag (vDisks created before the tag
+    # existed). The list is read because this SAN has no GET virtualdisks/<id>.
+    # Never fatal.
+    if ($volname =~ /:([1-9]\d*)$/) {
+        my $owner = $1;
+        eval {
+            my ($vd) = grep { lc($_->{Id}) eq lc($vd_id) } @{ ssy_get_vds($scfg, $storeid) };
+            ssy_ensure_vd_tag($scfg, $storeid, $vd, $owner) if $vd;
+        };
+        if (my $err = $@) {
+            $err =~ s/\s+\z//;
+            ssy_log('warning', "resize of vDisk %s: could not check its owner tag (%s)", $vd_id, $err);
+        }
+    }
+
+    # The PUT only grows the LUN on the SAN. PVE calls QEMU block_resize as
+    # soon as we return, so the node's block device must already report the
+    # new size or QEMU fails with "Cannot grow device files" (SSV-27448).
+    my $path = $class->filesystem_path($scfg, $volname);
+    my $present = eval { ssy_wait_for_local_resize($scfg, $path, $size) };
+    my $reason = $@;
+    $reason =~ s/\s+\z//;
+    return if $present;
+    if ($volname =~ /:(\d+)$/) { my $vmid = $1; $reason =~ s/<vmid>/$vmid/g; }
+
+    if (!$reason) {
+        # Expected for a stopped VM whose volume is not active on this node:
+        # activate_volume refreshes it on the next start.
+        die "$LOG_PREFIX: the SAN grew vDisk $vd_id to $size_GiB GB, but '$path' "
+          . "is not present on this node\n" if $running;
+        ssy_log('info', "resize: '%s' is not active on this node; it is "
+                      . "refreshed when the volume is activated", $path);
+        return;
+    }
+
+    # Dying is deliberate: QEMU block_resize would fail on an old-size device
+    # anyway. This message says why.
+    my $msg = "the SAN grew vDisk $vd_id to $size_GiB GB, but '$path' on this "
+            . "node did not follow: $reason";
+    die "$LOG_PREFIX: $msg\n" if $running;
+    ssy_log('warning', "%s", $msg);
+}
+
+sub ssy_round_up_mib {
+    my ($bytes) = @_;
+    my $mib = 1024 * 1024;
+    return int(($bytes + $mib - 1) / $mib) * $mib;
+}
+
+# A whole-MiB byte count as an exact GiB decimal ("2.30078125"): MiB/1024
+# has at most 10 decimal places, so %.10f loses nothing.
+sub ssy_gib_string {
+    my ($bytes) = @_;
+    my $s = sprintf('%.10f', $bytes / (1024 * 1024 * 1024));
+    $s =~ s/0+\z//;
+    $s =~ s/\.\z//;
+    return $s;
+}
+
+sub ssy_is_nvme { return (($_[0]->{protocol} // '') eq 'nvme-tcp') ? 1 : 0 }
+
+# The live sessions (iSCSI) or controllers (NVMe) of this storage's targets.
+# NVMe storages have exactly one target.
+sub ssy_storage_sessions {
+    my ($scfg, $cache) = @_;
+    my @targets = split(/\s*,\s*/, $scfg->{targets} // '');
+    my $lookup = \&iscsi_session;
+    if (ssy_is_nvme($scfg)) {
+        @targets = @targets[0 .. 0] if @targets;
+        $lookup = \&nvme_session;
+    }
+    return map { @{ $lookup->($cache, $_) // [] } } @targets;
+}
+
+# Make the kernel re-read the capacity of every LUN/namespace of this storage.
+# Stops early at $DEADLINE. Never dies: the caller's size check decides.
+sub ssy_rescan_storage_paths {
+    my ($scfg, $cache) = @_;
+    my @sessions = eval { ssy_storage_sessions($scfg, $cache) };
+    if (my $err = $@) {
+        $err =~ s/\s+\z//;
+        ssy_log('warning', "rescan: could not list the sessions of targets %s: %s",
+                $scfg->{targets} // '-', $err);
+        return;
+    }
+    if (!ssy_is_nvme($scfg)) {
+        iscsi_session_rescan(1, @sessions) if @sessions;
+        return;
+    }
+    for my $s (@sessions) {
+        last if ssy_past_deadline();
+        eval {
+            run_command([$NVME_CLI, 'ns-rescan', "/dev/$s->{session_id}"],
+                        outfunc => sub {}, errfunc => sub {},
+                        timeout => ssy_cmd_timeout());
+        };
+        if (my $err = $@) {
+            $err =~ s/\s+\z//;
+            ssy_log('warning', "NVMe rescan of %s failed: %s", $s->{session_id}, $err);
+        }
+    }
+}
+
+# Size in bytes of /sys/block/<bdev> (0 when unreadable).
+sub ssy_device_bytes {
+    my ($bdev) = @_;
+    my $sectors = file_read_firstline("$SYSFS/block/$bdev/size");
+    return defined($sectors) && $sectors =~ /^(\d+)$/ ? $1 * 512 : 0;
+}
+
+# The paths of dm map $bdev that are up ("running" SCSI device, "live" NVMe
+# controller), as { name => bytes }. A path without a state file counts as up.
+sub ssy_live_map_paths {
+    my ($bdev) = @_;
+    my %paths;
+    dir_glob_foreach("$SYSFS/block/$bdev/slaves", '([^.].*)', sub {
+        my ($slave) = @_;
+        my $state = file_read_firstline("$SYSFS/block/$slave/device/state");
+        return if defined($state) && $state !~ /^(?:running|live)\b/;
+        $paths{$slave} = ssy_device_bytes($slave);
+    });
+    return \%paths;
+}
+
+# All path devices of dm map $bdev, up or not.
+sub ssy_map_slaves {
+    my ($bdev) = @_;
+    my @slaves;
+    dir_glob_foreach("$SYSFS/block/$bdev/slaves", '([^.].*)', sub { push @slaves, $_[0] });
+    return sort @slaves;
+}
+
+sub ssy_fmt_paths {
+    my ($paths) = @_;
+    return join(', ', map { "$_=$paths->{$_}" } sort keys %$paths);
+}
+
+# Poll the device size until it reaches $size_bytes or $DEADLINE passes.
+sub ssy_wait_for_device_size {
+    my ($bdev, $size_bytes) = @_;
+    while (1) {
+        return 1 if ssy_device_bytes($bdev) >= $size_bytes;
+        return 0 if !defined($DEADLINE) || ssy_past_deadline();
+        usleep($POLL_USEC);
+    }
+}
+
+# Reload dm map $bdev so it picks up its paths' new size. Dies with
+# multipathd's own reply on a non-zero exit or a "fail" reply.
+sub ssy_resize_multipath_map {
+    my ($bdev) = @_;
+    my $name = file_read_firstline("$SYSFS/block/$bdev/dm/name") // '';
+    die "$bdev has no valid dm name\n" if $name !~ /^([\w.:-]+)$/;
+    my $map = $1;
+    my @reply;
+    my $keep = sub { push @reply, $_[0] if defined($_[0]) && $_[0] =~ /\S/ };
+    # `multipathd resize map X` as separate words: `multipathd -k "X"` goes
+    # interactive, reads EOF and exits 0 without resizing.
+    eval {
+        run_command([$MULTIPATHD_CLI, 'resize', 'map', $map],
+                    outfunc => $keep, errfunc => $keep,
+                    timeout => ssy_cmd_timeout());
+    };
+    my $reply = join(' ', @reply);
+    if (my $err = $@) {
+        $err =~ s/\s+\z//;
+        die "multipathd resize map $map failed: $err"
+          . (length($reply) ? " ($reply)" : '') . "\n";
+    }
+    die "multipathd resize map $map failed: $reply\n" if $reply =~ /\bfail/i;
+    return $map;
+}
+
+# The kernel block device ("dm-3", "sdb", "nvme1n1") behind $path, or undef
+# when the volume is not present on this node.
+sub ssy_local_block_device {
+    my ($path) = @_;
+    my $real = Cwd::realpath($path);
+    return $real && $real =~ m!^/dev/([\w-]+)$! ? $1 : undef;
+}
+
+# volume_resize: rescan this storage's paths until the device (for a dm map,
+# every live path) has the new size, then reload the map. Returns 1 when done,
+# 0 when the volume is not on this node; dies otherwise.
+sub ssy_wait_for_local_resize {
+    my ($scfg, $path, $size_bytes) = @_;
+    my $bdev = ssy_local_block_device($path) // return 0;
+    my $is_map = $bdev =~ /^dm-\d+$/;
+    local $DEADLINE = ssy_now() + $RESIZE_WAIT_SECS;
+    my ($cache, $paths, $last_rescan) = ({}, {});
+
+    while (1) {
+        if (!defined($last_rescan) || ssy_now() - $last_rescan >= $RESCAN_INTERVAL) {
+            ssy_rescan_storage_paths($scfg, $cache);
+            $last_rescan = ssy_now();
+        }
+        return 1 if ssy_device_bytes($bdev) >= $size_bytes;
+        if ($is_map) {
+            $paths = ssy_live_map_paths($bdev);
+            last if %$paths && !grep { $_ < $size_bytes } values %$paths;
+        }
+        if (ssy_past_deadline()) {
+            die sprintf("%s is still %d bytes after %d s, expected %d\n", $bdev,
+                        ssy_device_bytes($bdev), $RESIZE_WAIT_SECS, $size_bytes)
+                if !$is_map;
+            die "dm map $bdev has no live paths\n" if !%$paths;
+            my %stale = map { $_ => $paths->{$_} }
+                        grep { $paths->{$_} < $size_bytes } keys %$paths;
+            die sprintf("paths of %s did not reach %d bytes within %d s: %s\n",
+                        $bdev, $size_bytes, $RESIZE_WAIT_SECS, ssy_fmt_paths(\%stale));
+        }
+        usleep($POLL_USEC);
+    }
+
+    # multipathd refuses the resize while a path that is down (and so cannot
+    # be rescanned) still reports the old size: say which, and what to do.
+    my $map = eval { ssy_resize_multipath_map($bdev) };
+    if (my $err = $@) {
+        $err =~ s/\s+\z//;
+        my @down = grep { !exists($paths->{$_}) } ssy_map_slaves($bdev);
+        # Not "run the resize again": PVE would see the new size (the volume's
+        # activation refreshes the map) and skip both block_resize and the
+        # config update. A fresh start/migration plus a disk rescan does both.
+        $err .= sprintf("; path(s) %s of %s are down and still report the old size "
+                      . "- bring them back up, stop and start (or migrate) the VM, "
+                      . "then run 'qm disk rescan --vmid %s'",
+                        join(', ', @down), $bdev, '<vmid>') if @down;
+        die "$err\n";
+    }
+    if (!ssy_wait_for_device_size($bdev, $size_bytes)) {
+        die sprintf("dm map %s (%s) is still %d bytes after multipathd resize, "
+                  . "expected %d\n", $map, $bdev, ssy_device_bytes($bdev), $size_bytes);
+    }
+    ssy_log('info', "resize: %s (%s, map %s) now reports %d bytes",
+            $path, $bdev, $map, $size_bytes);
+    return 1;
+}
+
+# activate_volume: after a resize on another node, this node's paths and dm map
+# still have the old size. Forced rescan, once per activation call chain
+# ($cache); for a dm map whose live paths agree on a bigger size, reload the
+# map. Bounded by $ACTIVATE_WAIT_SECS. No REST call.
+sub ssy_refresh_stale_device {
+    my ($scfg, $path, $storeid, $cache) = @_;
+    my $bdev = ssy_local_block_device($path) // return;
+    local $DEADLINE = ssy_now() + $ACTIVATE_WAIT_SECS;
+    $cache //= {};
+    my $key = 'ssy_paths_rescanned:' . ($storeid // '');
+    my $last_rescan;
+    if (!$cache->{$key}) {
+        ssy_rescan_storage_paths($scfg, $cache);
+        $cache->{$key} = 1;
+        $last_rescan = ssy_now();
+    }
+    return if $bdev !~ /^dm-\d+$/;
+
+    while (1) {
+        my $paths = ssy_live_map_paths($bdev);
+        my $have = ssy_device_bytes($bdev);
+        my @sizes = sort { $a <=> $b } values %$paths;
+        return if !@sizes || $sizes[-1] <= $have;   # nothing newer than the map
+        if ($sizes[0] == $sizes[-1]) {
+            ssy_log('info', "activate: dm map %s is %d bytes but its paths are %d; "
+                          . "resizing the map", $bdev, $have, $sizes[0]);
+            my $map = ssy_resize_multipath_map($bdev);
+            die sprintf("dm map %s (%s) is still %d bytes after multipathd resize, "
+                      . "expected %d\n", $map, $bdev, ssy_device_bytes($bdev), $sizes[0])
+                if !ssy_wait_for_device_size($bdev, $sizes[0]);
+            return;
+        }
+        # Paths disagree: some are mid-update. Rescan again (spaced out) and
+        # re-check until the budget is spent.
+        die sprintf("paths of %s disagree on the size after %d s (%s); map left "
+                  . "at %d bytes\n", $bdev, $ACTIVATE_WAIT_SECS,
+                    ssy_fmt_paths($paths), $have) if ssy_past_deadline();
+        if (!defined($last_rescan) || ssy_now() - $last_rescan >= $RESCAN_INTERVAL) {
+            ssy_rescan_storage_paths($scfg, $cache);
+            $last_rescan = ssy_now();
+        }
+        usleep($POLL_USEC);
+    }
 }
 
 sub volume_has_feature {
     my ($class, $scfg, $feature, $storeid, $volname, $snapname, $running) = @_;
 
     my $features = {
-    copy => { current => 1},
+    copy => { current => 1, snap => 1 },
+    snapshot => { current => 1, snap => 1 },
     };
 
     my ($vtype, $name, $vmid, $basename, $basevmid, $isBase) =
