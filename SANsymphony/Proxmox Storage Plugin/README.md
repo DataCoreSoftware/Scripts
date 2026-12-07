@@ -50,7 +50,7 @@ Install the plugin on **every** node in the cluster.
 **APT repository (recommended)**
 ```bash
 wget -P /usr/share/keyrings https://github.com/DataCoreSoftware/Scripts/releases/download/SSY_PVE_Plugin/ssy-pgp-key.public
-echo "deb [signed-by=/usr/share/keyrings/ssy-pgp-key.public] https://datacoresoftware.github.io/Scripts/ssy-apt-repo stable main" | tee /etc/apt/sources.list.d/ssy.list
+echo "deb [signed-by=/usr/share/keyrings/ssy-pgp-key.public] https://datacoresoftware.github.io/Scripts/ssy-apt-repo ssy main" | tee /etc/apt/sources.list.d/ssy.list
 apt update && apt install ssy-plugin
 ```
 
