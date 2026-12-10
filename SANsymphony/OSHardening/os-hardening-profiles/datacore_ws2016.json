@@ -6,6 +6,7 @@
     "listsFolder": "lists",
     "configs": [
         "finding_list_datacore_cis_microsoft_windows_server_2016_1607_3.0.0_member_machine.csv",
+        "finding_list_datacore_sansymphony_remote_management.csv",
         "finding_list_datacore_cis_microsoft_windows_server_2016_1607_3.0.0_user.csv"
     ]
 }
