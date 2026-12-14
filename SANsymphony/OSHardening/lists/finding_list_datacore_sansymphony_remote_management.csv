@@ -1,0 +1,4 @@
+ID,Category,Name,Method,MethodArgument,RegistryPath,RegistryItem,RegistryPathIntune,RegistryPathDCP,RegistryItemIntune,ClassName,Namespace,Property,DefaultValue,DefaultValueIntune,RecommendedValue,RecommendedValueIntune,Operator,OperatorIntune,Severity,Filter
+DCS-1,"Windows Firewall","DataCore Remote Management - RPC Endpoint Mapper (TCP-In)",FirewallRule,Any|Inbound|Allow|TCP|RPCEPMap|,,,,,,,,,False,,True,,=,,Medium,
+DCS-2,"Windows Firewall","DataCore Remote Management - WMI over dynamic RPC (TCP-In)",FirewallRule,Any|Inbound|Allow|TCP|RPC|,,,,,,,,,False,,True,,=,,Medium,
+DCS-3,"Windows Firewall","DataCore Remote Management - SMB (TCP-In)",FirewallRule,Any|Inbound|Allow|TCP|445|,,,,,,,,,False,,True,,=,,Medium,
